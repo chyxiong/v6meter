@@ -80,6 +80,8 @@ internal sealed class HotspotSplitService
         public string CampusName { get; set; } = "";
         public string TargetId { get; set; } = "";
         public string TargetName { get; set; } = "";
+        /// <summary>接管的是系统上已经存在的分流（例如旧版残留），还原时让 Windows 重算自动 metric。</summary>
+        public bool Adopted { get; set; }
         public List<MetricSnapshot> Originals { get; set; } = new();
         public List<RouteRecord> Routes { get; set; } = new();
     }
@@ -298,11 +300,24 @@ internal sealed class HotspotSplitService
             }
             state.Originals = originals;
 
+            // 系统已经走目标网卡（旧版/手动留下的分流）：直接接管，不再重复改 metric，
+            // 让计费抑制立刻生效；还原时改回自动 metric，交给 Windows 重算。
+            if (GetActiveDefaultV4Index() == target.Index)
+            {
+                state.Adopted = true;
+                _applied = state;
+                SaveState(state);
+                LastError = null;
+                Log($"adopt existing split: target={target.Name}({target.Index})");
+                AppliedChanged?.Invoke();
+                return true;
+            }
+
             // 1) 校园网 IPv4 让位、IPv6 保持优先；目标网卡 IPv4 优先、IPv6 让位。
-            WriteMetric(campus.Index, AfInet, 9000);
-            WriteMetric(campus.Index, AfInet6, 10);
-            WriteMetric(target.Index, AfInet, 5);
-            WriteMetric(target.Index, AfInet6, 9000);
+            bool campusV4 = WriteMetric(campus.Index, AfInet, 9000, 0);
+            bool campusV6 = WriteMetric(campus.Index, AfInet6, 10, 0);
+            bool targetV4 = WriteMetric(target.Index, AfInet, 5, 0);
+            bool targetV6 = WriteMetric(target.Index, AfInet6, 9000, 0);
 
             // 2) 校园网段仍走校园网关（认证页/内网不受影响）。
             if (campus.V4Gateway != null)
@@ -314,26 +329,46 @@ internal sealed class HotspotSplitService
                 }
             }
 
-            // 3) 校验默认路由确实切到了目标网卡；没切成功就回滚。
-            if (GetActiveDefaultV4Index() != target.Index)
+            // 3) 路由表刷新有延迟，重试几次；仍不成功就回滚并给出可诊断的信息。
+            if (!WaitForDefaultRoute(target.Index, out int? current))
             {
+                var campusMetric = ReadMetric(campus.Index, AfInet);
+                var targetMetric = ReadMetric(target.Index, AfInet);
+                string detail = $"目标网卡 {target.Index}，当前默认 {current?.ToString() ?? "未知"}；" +
+                                $"校园 v4={campusMetric?.Metric}/{campusMetric?.Automatic}，目标 v4={targetMetric?.Metric}/{targetMetric?.Automatic}；" +
+                                $"写入 campusV4={campusV4} campusV6={campusV6} targetV4={targetV4} targetV6={targetV6}；{_metricError}";
                 Rollback(state);
-                error = "IPv4 默认路由没有切换成功（可能被其它策略/VPN 抢占）。";
+                Log("apply failed: " + detail);
+                error = "IPv4 默认路由没有切换成功（" + detail + "）。";
                 return false;
             }
 
             _applied = state;
             SaveState(state);
             LastError = null;
+            Log($"apply ok: campus={campus.Name}({campus.Index}) target={target.Name}({target.Index})");
             AppliedChanged?.Invoke();
             return true;
         }
         catch (Exception ex)
         {
             Rollback(state);
+            Log("apply exception: " + ex);
             error = "切换失败：" + ex.Message;
             return false;
         }
+    }
+
+    private static bool WaitForDefaultRoute(int targetIndex, out int? current)
+    {
+        current = null;
+        for (int i = 0; i < 8; i++)
+        {
+            current = GetActiveDefaultV4Index();
+            if (current == targetIndex) return true;
+            System.Threading.Thread.Sleep(300);
+        }
+        return false;
     }
 
     private void Rollback(AppliedState state)
@@ -357,9 +392,13 @@ internal sealed class HotspotSplitService
             foreach (var r in state.Routes)
                 if (r.Added) DeleteRoute(r.Network, r.Mask, r.NextHop, r.InterfaceIndex);
             foreach (var m in state.Originals)
-                WriteMetric(m.InterfaceIndex, m.Family, m.Metric, m.Automatic);
+            {
+                // 接管来的分流不知道原始 metric，直接把自动 metric 打开让 Windows 重算。
+                WriteMetric(m.InterfaceIndex, m.Family, m.Metric, state.Adopted ? 1 : m.Automatic);
+            }
             _applied = null;
             DeleteState();
+            Log("restored");
             AppliedChanged?.Invoke();
             return true;
         }
@@ -434,49 +473,78 @@ internal sealed class HotspotSplitService
         return null;
     }
 
+    private static string _metricError = "";
+
+    private static bool MetricMatches(MetricSnapshot? s, int metric, int wantAuto) =>
+        s != null && (wantAuto == 1 ? s.Automatic == 1 : s.Metric == metric && s.Automatic == 0);
+
     private static bool WriteMetric(int ifIndex, int family, int metric, int? automatic = null)
     {
+        _metricError = "";
+        int wantAuto = automatic ?? AutoDisabled;
+        string iface = family == AfInet ? "ipv4" : "ipv6";
+        string metricArg = wantAuto == 1 ? "metric=automatic" : $"metric={metric}";
         try
         {
-            using var searcher = new ManagementObjectSearcher(
-                new ManagementScope(@"root\StandardCimv2"),
-                new ObjectQuery($"SELECT InterfaceMetric, AutomaticMetric FROM MSFT_NetIPInterface WHERE InterfaceIndex = {ifIndex} AND AddressFamily = {family}"));
-            foreach (ManagementObject mo in searcher.Get())
+            var psi = new ProcessStartInfo("netsh", $"interface {iface} set interface {ifIndex} {metricArg}")
             {
-                using (mo)
-                {
-                    mo["InterfaceMetric"] = (uint)metric;
-                    mo["AutomaticMetric"] = (byte)(automatic ?? AutoDisabled);
-                    mo.Put();
-                    return true;
-                }
-            }
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            using var p = Process.Start(psi);
+            p?.WaitForExit(8000);
+            string output = p == null ? "" : (p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd()).Trim();
+            var after = ReadMetric(ifIndex, family);
+            if (MetricMatches(after, metric, wantAuto))
+                return true;
+            _metricError = $"netsh {iface} 后读回 {after?.Metric}/{after?.Automatic}，期望 {metric}/{wantAuto}" +
+                           (output.Length > 0 ? "；" + output : "");
         }
-        catch { }
+        catch (Exception ex)
+        {
+            _metricError = "netsh: " + ex.Message;
+        }
         return false;
     }
-
     private static int? GetActiveDefaultV4Index()
     {
         try
         {
+            // 不在 WQL 里过滤 DestinationPrefix，避免不同系统上的查询差异；取回后在代码里筛。
             using var searcher = new ManagementObjectSearcher(
                 new ManagementScope(@"root\StandardCimv2"),
-                new ObjectQuery("SELECT InterfaceIndex, RouteMetric, InterfaceMetric FROM MSFT_NetRoute WHERE AddressFamily = 2 AND DestinationPrefix = '0.0.0.0/0'"));
+                new ObjectQuery("SELECT InterfaceIndex, AddressFamily, DestinationPrefix, RouteMetric, InterfaceMetric FROM MSFT_NetRoute"));
             int bestIndex = -1;
             long best = long.MaxValue;
             foreach (ManagementObject mo in searcher.Get())
                 using (mo)
                 {
+                    if (Convert.ToInt32(mo["AddressFamily"] ?? 0) != AfInet) continue;
+                    if (!string.Equals(Convert.ToString(mo["DestinationPrefix"]), "0.0.0.0/0", StringComparison.Ordinal)) continue;
                     long cost = Convert.ToInt64(mo["RouteMetric"] ?? 0) + Convert.ToInt64(mo["InterfaceMetric"] ?? 0);
                     int idx = Convert.ToInt32(mo["InterfaceIndex"] ?? 0);
                     if (cost < best) { best = cost; bestIndex = idx; }
                 }
             return bestIndex >= 0 ? bestIndex : null;
         }
-        catch { return null; }
+        catch (Exception ex)
+        {
+            Log("default route query failed: " + ex.Message);
+            return null;
+        }
     }
 
+    private static void Log(string message)
+    {
+        try
+        {
+            string path = Path.Combine(Path.GetTempPath(), "v6meter-hotspot.log");
+            File.AppendAllText(path, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}\r\n", Encoding.UTF8);
+        }
+        catch { }
+    }
     // ---------------------------------------------------------------- routes
 
     private RouteRecord? AddRoute(string network, string mask, string nextHop, int ifIndex)
@@ -595,6 +663,50 @@ internal sealed class HotspotSplitService
                 svc.RecoverStaleState();
                 bool ok = svc.Restore(out string? message);
                 result = ok ? "OK: 已停止并还原" : ("没有需要还原的分流状态" + (message != null ? "：" + message : ""));
+                break;
+            }
+            case "diag":
+            {
+                svc.RecoverStaleState();
+                var sb = new StringBuilder(svc.DescribeLinks(AppSettings.HotspotAdapterId));
+                var links = svc.GetLinks(force: true);
+                foreach (var l in links)
+                {
+                    MetricSnapshot? v4 = ReadMetric(l.Index, AfInet);
+                    MetricSnapshot? v6 = ReadMetric(l.Index, AfInet6);
+                    sb.AppendLine($"[{l.Index}] {l.Name}: v4={v4?.Metric}/{v4?.Automatic} v6={v6?.Metric}/{v6?.Automatic}");
+                }
+                sb.AppendLine("默认 IPv4 网卡：" + (GetActiveDefaultV4Index()?.ToString() ?? "未知"));
+                var campus = svc.FindCampus(links, AppSettings.HotspotAdapterId);
+                if (campus != null)
+                {
+                    var m = ReadMetric(campus.Index, AfInet);
+                    if (m != null)
+                    {
+                        int probe = m.Metric == 9000 ? 8999 : m.Metric + 1;
+                        bool w1 = WriteMetric(campus.Index, AfInet, probe, 0);
+                        string err1 = _metricError;
+                        var r1 = ReadMetric(campus.Index, AfInet);
+                        bool w2 = WriteMetric(campus.Index, AfInet, m.Metric, m.Automatic);
+                        sb.AppendLine($"写测试：{m.Metric} → {probe} {(w1 ? "OK" : "失败")}（读回 {r1?.Metric}），还原 {(w2 ? "OK" : "失败")}；{err1}");
+                    }
+                }
+                sb.AppendLine("管理员：" + (IsElevated ? "是" : "否"));
+                result = sb.ToString();
+                break;
+            }
+            case "repair":
+            {
+                svc.RecoverStaleState();
+                var links = svc.GetLinks(force: true);
+                int n = 0;
+                foreach (var l in links)
+                    foreach (int family in new[] { AfInet, AfInet6 })
+                    {
+                        var m = ReadMetric(l.Index, family);
+                        if (m != null && WriteMetric(l.Index, family, m.Metric, 1)) n++;
+                    }
+                result = $"OK: 已把 {n} 项网卡 metric 恢复为自动（让 Windows 重新选择默认路由）";
                 break;
             }
             default:
