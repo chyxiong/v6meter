@@ -1,0 +1,28 @@
+{
+    "campus_adapter":  "auto",
+    "hotspot_adapter":  "auto",
+    "campus_cidrs":  [
+                         "172.18.0.0/16",
+                         "210.45.0.0/16"
+                     ],
+    "campus_v4_metric":  9000,
+    "hotspot_v4_metric":  5,
+    "campus_v6_metric":  10,
+    "disable_hotspot_ipv6":  true,
+    "poll_seconds":  5,
+    "campus_wifi_patterns":  [
+                                 "HFUT",
+                                 "hfut",
+                                 "EDU",
+                                 "eduroam"
+                             ],
+    "hotspot_hints":  [
+                          "RNDIS",
+                          "Remote NDIS",
+                          "USB",
+                          "iPhone",
+                          "Android",
+                          "Tethering",
+                          "热点"
+                      ]
+}

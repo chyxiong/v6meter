@@ -20,6 +20,13 @@ internal static class AppSettings
         set => Set(nameof(CampusAutoLogin), value ? 1 : 0);
     }
 
+    /// <summary>热点分流：检测到手机热点时自动把 IPv4 切到热点（需要管理员模式）。</summary>
+    public static bool HotspotSplitEnabled
+    {
+        get => Get(nameof(HotspotSplitEnabled), 0) != 0;
+        set => Set(nameof(HotspotSplitEnabled), value ? 1 : 0);
+    }
+
     /// <summary>Rate-alert notifications are off until this local time (kept so "today" survives a restart).</summary>
     public static DateTime AlertsSnoozedUntil
     {

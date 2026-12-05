@@ -49,6 +49,7 @@ internal sealed class TrayApp : ApplicationContext
     private AppConfig _config;
     private MainForm? _form;
     private bool _hot;
+    private bool? _lastHotspotFree;
     private CampusStatus? _campus;
     private DateTime _campusAt;
     private bool _exiting;
@@ -165,6 +166,14 @@ internal sealed class TrayApp : ApplicationContext
         }
         if (showWindow || renderPath != null)
             ShowMainWindow();
+
+        // 热点分流：上次开启过、且当前是管理员模式，就随 v6meter 一起启动监控。
+        if (renderPath == null && AppSettings.HotspotSplitEnabled && HotspotSplit.IsAdmin)
+        {
+            string? hsError = HotspotSplit.Start();
+            if (hsError != null)
+                Notify("热点分流未能自动启动", hsError, ToolTipIcon.Warning);
+        }
     }
 
     private ContextMenuStrip BuildMenu()
@@ -179,6 +188,7 @@ internal sealed class TrayApp : ApplicationContext
         menu.Opening += (s, e) => RefreshAutostart();
         menu.Items.Add(BuildAlertMenu(menu));
         menu.Items.Add(BuildAutoLoginMenu(menu));
+        menu.Items.Add(BuildHotspotSplitMenu(menu));
         menu.Items.Add("打开配置文件", null, (s, e) => OpenConfig());
         if (Mode == MeterMode.User)
             menu.Items.Add("以管理员身份运行（显示进程、区分收费流量）", null, (s, e) => RestartElevated());
@@ -240,6 +250,77 @@ internal sealed class TrayApp : ApplicationContext
             SnoozeAlerts(RateAlerter.EndOfDay(DateTime.Now));
     }
 
+    /// <summary>"热点分流" submenu: 检测到手机热点时把 IPv4 切到热点（需要管理员模式）。</summary>
+    private ToolStripMenuItem BuildHotspotSplitMenu(ContextMenuStrip owner)
+    {
+        var root = new ToolStripMenuItem("热点分流");
+        var status = new ToolStripMenuItem { Enabled = false };
+        var toggle = new ToolStripMenuItem("自动分流（检测到热点时切换）");
+        root.DropDownItems.Add(status);
+        root.DropDownItems.Add(new ToolStripSeparator());
+        root.DropDownItems.Add(toggle);
+        root.DropDownItems.Add("立即启动监控", null, (s, e) => StartHotspotSplit());
+        root.DropDownItems.Add("停止并还原", null, (s, e) => StopHotspotSplit());
+        root.DropDownItems.Add("查看状态", null, (s, e) =>
+        {
+            string text = HotspotSplit.RunStatus();
+            MessageBox.Show(_form, string.IsNullOrWhiteSpace(text) ? "（没有输出）" : text, "热点分流状态",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+        });
+        owner.Opening += (s, e) =>
+        {
+            bool ready = HotspotSplit.ScriptReady;
+            bool admin = HotspotSplit.IsAdmin;
+            bool on = AppSettings.HotspotSplitEnabled;
+            root.Text = on ? "热点分流（已开启）" : "热点分流";
+            status.Text = !ready
+                ? "未找到脚本：热点分流\\热点分流.ps1"
+                : !admin
+                    ? "需要管理员模式（完整模式）才能使用"
+                    : on
+                        ? (HotspotSplit.IsRunning ? "正在监控：检测到热点自动切换" : "已开启，等待启动")
+                        : "未开启（IPv4 走校园网）";
+            toggle.Checked = on;
+            toggle.Enabled = ready && admin;
+            root.DropDownItems[3].Enabled = ready && admin && !HotspotSplit.IsRunning;
+            root.DropDownItems[4].Enabled = admin && ready;
+        };
+        toggle.Click += (s, e) =>
+        {
+            if (!AppSettings.HotspotSplitEnabled)
+            {
+                AppSettings.HotspotSplitEnabled = true;
+                StartHotspotSplit();
+            }
+            else
+            {
+                StopHotspotSplit();
+            }
+        };
+        return root;
+    }
+
+    private void StartHotspotSplit()
+    {
+        string? err = HotspotSplit.Start();
+        if (err != null)
+        {
+            Notify("热点分流未能启动", err, ToolTipIcon.Warning);
+            return;
+        }
+        Notify("热点分流已启动", "检测到手机热点后，IPv4 会切到热点；热点断开自动还原。", ToolTipIcon.Info);
+    }
+
+    private void StopHotspotSplit()
+    {
+        AppSettings.HotspotSplitEnabled = false;
+        string? err = HotspotSplit.StopAndRestore();
+        if (err != null)
+            Notify("热点分流还原出错", err, ToolTipIcon.Warning);
+        else
+            Notify("热点分流已停止", "网络设置已还原。", ToolTipIcon.Info);
+    }
+
     private void SetWidgetEnabled(bool enabled)
     {
         AppSettings.ShowTaskbarWidget = enabled;
@@ -266,19 +347,34 @@ internal sealed class TrayApp : ApplicationContext
         if (_exiting)
             return;
 
+        // 热点分流生效时，IPv4 全部走手机热点，不属于校园网计费：
+        // 计费统计归零，也不再触发超速告警（否则会把手机流量误报成校园网计费）。
+        bool hotspotFree = HotspotSplit.IsApplied;
+        if (_lastHotspotFree is { } prevFree && prevFree != hotspotFree)
+        {
+            Notify(hotspotFree ? "IPv4 已切到手机热点" : "IPv4 已回到校园网",
+                hotspotFree ? "手机分流已生效，IPv4 不再计入校园网流量。" : "手机分流已停止，IPv4 重新计入校园网。",
+                ToolTipIcon.Info);
+        }
+        _lastHotspotFree = hotspotFree;
+
         // Since this run started. Admin: billed IPv4 by the configured rules. User mode: estimated IPv4 download.
-        _runBytes = Mode == MeterMode.Admin ? BillingRules.BilledBytes(snap.Total, _config) : snap.Total.V4(NetDirection.Recv);
+        _runBytes = hotspotFree
+            ? 0
+            : Mode == MeterMode.Admin ? BillingRules.BilledBytes(snap.Total, _config) : snap.Total.V4(NetDirection.Recv);
 
         // Rate alert on billed download. Admin mode names the top process; user mode only has the estimated total.
-        long billedDown = BillingRules.BilledDown(snap.LastSecond, _config);
-        (string Key, string Name)? top = Mode == MeterMode.User
-            ? ("*", "")
-            : snap.Processes
-                .Select(p => (p, b: BillingRules.BilledDown(p.LastSecond, _config)))
-                .Where(x => x.b > 0)
-                .OrderByDescending(x => x.b)
-                .Select(x => ((string Key, string Name)?)(x.p.Identity.Key, x.p.Identity.DisplayName))
-                .FirstOrDefault();
+        long billedDown = hotspotFree ? 0 : BillingRules.BilledDown(snap.LastSecond, _config);
+        (string Key, string Name)? top = hotspotFree
+            ? null
+            : Mode == MeterMode.User
+                ? ("*", "")
+                : snap.Processes
+                    .Select(p => (p, b: BillingRules.BilledDown(p.LastSecond, _config)))
+                    .Where(x => x.b > 0)
+                    .OrderByDescending(x => x.b)
+                    .Select(x => ((string Key, string Name)?)(x.p.Identity.Key, x.p.Identity.DisplayName))
+                    .FirstOrDefault();
         var alert = _rateAlerter.Update(snap.Time, billedDown, top);
         if (alert != null)
             Notify("IPv4 计费流量偏高", (Mode == MeterMode.User
@@ -293,7 +389,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Text = Tooltip(snap);
         _widget?.SetRates(snap.LastSecond.V4(NetDirection.Recv), snap.LastSecond.V6(NetDirection.Recv), _hot);
 
-        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, AutoLoginNote()));
+        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, AutoLoginNote(), HotspotSplit.IsApplied));
 
         if (_renderPath != null && ++_ticks == 12 && _form != null)
         {
@@ -701,9 +797,12 @@ internal sealed class TrayApp : ApplicationContext
             text.AppendLine($"月限额：{ByteFormat.Size(quota)}，已用 {100.0 * status.ActualFlowBytes / quota:F1}%");
         text.AppendLine($"账户余额：{status.BalanceYuan:F2} 元");
         text.AppendLine();
-        text.AppendLine(Mode == MeterMode.Admin
-            ? $"本次运行（{_since:HH:mm} 起）本工具统计的计费 IPv4：{ByteFormat.Size(_runBytes)}"
-            : $"本次运行（{_since:HH:mm} 起）的 IPv4 下行（估算）：{ByteFormat.Size(_runBytes)}");
+        if (HotspotSplit.IsApplied)
+            text.AppendLine($"本次运行（{_since:HH:mm} 起）：已分流到手机热点，IPv4 不计入校园网计费");
+        else
+            text.AppendLine(Mode == MeterMode.Admin
+                ? $"本次运行（{_since:HH:mm} 起）本工具统计的计费 IPv4：{ByteFormat.Size(_runBytes)}"
+                : $"本次运行（{_since:HH:mm} 起）的 IPv4 下行（估算）：{ByteFormat.Size(_runBytes)}");
         text.AppendLine();
         text.Append("提示：" + CampusPortal.HolidayNote);
         MessageBox.Show(_form, text.ToString(), "校园网用量", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -785,6 +884,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Dispose();
         _icons.Dispose();
         _form?.Dispose();
+        try { HotspotSplit.StopAndRestore(); } catch { }
         ExitThread();
     }
 

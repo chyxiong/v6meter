@@ -14,6 +14,14 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // Hidden smoke-test entry: v6meter.exe --hotspot-split status|start|stop
+        int hs = Array.IndexOf(args, "--hotspot-split");
+        if (hs >= 0)
+        {
+            string action = hs + 1 < args.Length ? args[hs + 1] : "status";
+            return HotspotSplit.RunCli(action);
+        }
+
         if (args.Contains("--autostart"))
             return Autostart.RunHelper(args);
 
@@ -24,7 +32,12 @@ internal static class Program
             catch (ArgumentException) { } // already gone
         }
 
-        using var mutex = new Mutex(initiallyOwned: true, @"Global\v6meter-single-instance", out bool createdNew);
+        // Test hook: V6METER_INSTANCE_SUFFIX lets a second copy run for UI smoke tests.
+        string mutexName = @"Global\v6meter-single-instance";
+        string? instanceSuffix = Environment.GetEnvironmentVariable("V6METER_INSTANCE_SUFFIX");
+        if (!string.IsNullOrEmpty(instanceSuffix))
+            mutexName += "-" + instanceSuffix;
+        using var mutex = new Mutex(initiallyOwned: true, mutexName, out bool createdNew);
         if (!createdNew)
         {
             MessageBox.Show("v6meter 已经在运行了，请在任务栏通知区域找到它的图标。", "v6meter", MessageBoxButtons.OK, MessageBoxIcon.Information);
