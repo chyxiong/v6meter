@@ -19,7 +19,7 @@ internal static class Program
         if (hs >= 0)
         {
             string action = hs + 1 < args.Length ? args[hs + 1] : "status";
-            return HotspotSplit.RunCli(action);
+            return HotspotSplitService.RunCli(action);
         }
 
         if (args.Contains("--autostart"))

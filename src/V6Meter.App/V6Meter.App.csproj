@@ -29,13 +29,4 @@
     <ProjectReference Include="..\V6Meter.Core\V6Meter.Core.csproj" />
   </ItemGroup>
 
-  <!-- 热点分流引擎：随构建/发布复制到 exe 同目录的 热点分流\ 文件夹 -->
-  <ItemGroup>
-    <None Include="assets\hotspot-split\**\*">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-      <Link>热点分流\%(RecursiveDir)%(Filename)%(Extension)</Link>
-    </None>
-  </ItemGroup>
-
 </Project>

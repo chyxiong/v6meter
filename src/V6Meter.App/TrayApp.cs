@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Diagnostics;
 using System.Security.Principal;
 using System.Text.Json;
@@ -49,7 +49,9 @@ internal sealed class TrayApp : ApplicationContext
     private AppConfig _config;
     private MainForm? _form;
     private bool _hot;
-    private bool? _lastHotspotFree;
+    private readonly HotspotSplitService _hotspotSplit = new();
+    private readonly System.Windows.Forms.Timer _hotspotDebounce = new() { Interval = 2500 };
+    private readonly System.Windows.Forms.Timer _hotspotWatchdog = new() { Interval = 60_000 };
     private CampusStatus? _campus;
     private DateTime _campusAt;
     private bool _exiting;
@@ -167,12 +169,17 @@ internal sealed class TrayApp : ApplicationContext
         if (showWindow || renderPath != null)
             ShowMainWindow();
 
-        // 热点分流：上次开启过、且当前是管理员模式，就随 v6meter 一起启动监控。
-        if (renderPath == null && AppSettings.HotspotSplitEnabled && HotspotSplit.IsAdmin)
+        // 热点分流：目标网卡由用户在托盘菜单里显式选择；网络变化时重新评估，
+        // 启动时先收拾上次被强杀可能残留的 metric/路由。
+        _hotspotSplit.AppliedChanged += () => _ui.Post(_ => OnHotspotSplitAppliedChanged(), null);
+        _hotspotDebounce.Tick += (s, e) => { _hotspotDebounce.Stop(); ApplyHotspotPolicy(notify: false); };
+        _hotspotWatchdog.Tick += (s, e) => ApplyHotspotPolicy(notify: false);
+        if (renderPath == null)
         {
-            string? hsError = HotspotSplit.Start();
-            if (hsError != null)
-                Notify("热点分流未能自动启动", hsError, ToolTipIcon.Warning);
+            _hotspotSplit.RecoverStaleState();
+            _hotspotWatchdog.Start();
+            if (AppSettings.HotspotSplitEnabled)
+                ApplyHotspotPolicy(notify: false);
         }
     }
 
@@ -250,75 +257,115 @@ internal sealed class TrayApp : ApplicationContext
             SnoozeAlerts(RateAlerter.EndOfDay(DateTime.Now));
     }
 
-    /// <summary>"热点分流" submenu: 检测到手机热点时把 IPv4 切到热点（需要管理员模式）。</summary>
+    /// <summary>"热点分流" submenu：目标网卡由用户显式选择，IPv4 切到该网卡、校园网保留 IPv6。</summary>
     private ToolStripMenuItem BuildHotspotSplitMenu(ContextMenuStrip owner)
     {
         var root = new ToolStripMenuItem("热点分流");
         var status = new ToolStripMenuItem { Enabled = false };
-        var toggle = new ToolStripMenuItem("自动分流（检测到热点时切换）");
+        var targets = new ToolStripMenuItem("目标网卡（手机热点）");
+        var toggle = new ToolStripMenuItem("自动分流（选中的网卡连接时切换）");
         root.DropDownItems.Add(status);
         root.DropDownItems.Add(new ToolStripSeparator());
+        root.DropDownItems.Add(targets);
         root.DropDownItems.Add(toggle);
-        root.DropDownItems.Add("立即启动监控", null, (s, e) => StartHotspotSplit());
+        root.DropDownItems.Add("立即应用", null, (s, e) => ApplyHotspotNow());
         root.DropDownItems.Add("停止并还原", null, (s, e) => StopHotspotSplit());
-        root.DropDownItems.Add("查看状态", null, (s, e) =>
-        {
-            string text = HotspotSplit.RunStatus();
-            MessageBox.Show(_form, string.IsNullOrWhiteSpace(text) ? "（没有输出）" : text, "热点分流状态",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-        });
         owner.Opening += (s, e) =>
         {
-            bool ready = HotspotSplit.ScriptReady;
-            bool admin = HotspotSplit.IsAdmin;
+            bool admin = HotspotSplitService.IsElevated;
             bool on = AppSettings.HotspotSplitEnabled;
-            root.Text = on ? "热点分流（已开启）" : "热点分流";
-            status.Text = !ready
-                ? "未找到脚本：热点分流\\热点分流.ps1"
-                : !admin
-                    ? "需要管理员模式（完整模式）才能使用"
-                    : on
-                        ? (HotspotSplit.IsRunning ? "正在监控：检测到热点自动切换" : "已开启，等待启动")
-                        : "未开启（IPv4 走校园网）";
+            string selected = AppSettings.HotspotAdapterId;
+            root.Text = _hotspotSplit.IsApplied ? "热点分流（已分流）" : "热点分流";
+            status.Text = _hotspotSplit.Describe(selected, on);
+
+            targets.DropDownItems.Clear();
+            List<HotspotSplitService.AdapterLink> candidates = new();
+            try { candidates = _hotspotSplit.GetCandidates(selected); } catch { }
+            if (candidates.Count == 0)
+            {
+                targets.DropDownItems.Add(new ToolStripMenuItem("（未检测到可用的第二块联网网卡）") { Enabled = false });
+            }
+            else
+            {
+                foreach (var c in candidates)
+                {
+                    var item = new ToolStripMenuItem(c.Display)
+                    {
+                        Checked = string.Equals(c.Id, selected, StringComparison.OrdinalIgnoreCase),
+                    };
+                    string id = c.Id;
+                    item.Click += (s2, e2) =>
+                    {
+                        AppSettings.HotspotAdapterId = id;
+                        ApplyHotspotPolicy(notify: true);
+                    };
+                    targets.DropDownItems.Add(item);
+                }
+            }
+
             toggle.Checked = on;
-            toggle.Enabled = ready && admin;
-            root.DropDownItems[3].Enabled = ready && admin && !HotspotSplit.IsRunning;
-            root.DropDownItems[4].Enabled = admin && ready;
+            toggle.Enabled = admin;
+            root.DropDownItems[4].Enabled = admin;
+            root.DropDownItems[5].Enabled = _hotspotSplit.IsApplied || admin;
         };
         toggle.Click += (s, e) =>
         {
             if (!AppSettings.HotspotSplitEnabled)
             {
+                if (string.IsNullOrEmpty(AppSettings.HotspotAdapterId))
+                {
+                    Notify("热点分流", "请先在“热点分流 → 目标网卡”里选择手机热点。", ToolTipIcon.Info);
+                    return;
+                }
                 AppSettings.HotspotSplitEnabled = true;
-                StartHotspotSplit();
+                ApplyHotspotPolicy(notify: true);
             }
             else
             {
+                AppSettings.HotspotSplitEnabled = false;
                 StopHotspotSplit();
             }
         };
         return root;
     }
 
-    private void StartHotspotSplit()
+    private void ApplyHotspotPolicy(bool notify)
     {
-        string? err = HotspotSplit.Start();
-        if (err != null)
+        _hotspotSplit.Evaluate(AppSettings.HotspotSplitEnabled, AppSettings.HotspotAdapterId, out string? message);
+        if (notify && message != null)
+            Notify("热点分流", message, ToolTipIcon.Warning);
+    }
+
+    private void ApplyHotspotNow()
+    {
+        var (_, _, error) = _hotspotSplit.Resolve(AppSettings.HotspotAdapterId);
+        if (error != null)
         {
-            Notify("热点分流未能启动", err, ToolTipIcon.Warning);
+            Notify("热点分流", error, ToolTipIcon.Warning);
             return;
         }
-        Notify("热点分流已启动", "检测到手机热点后，IPv4 会切到热点；热点断开自动还原。", ToolTipIcon.Info);
+        _hotspotSplit.Evaluate(true, AppSettings.HotspotAdapterId, out string? message);
+        if (message != null)
+            Notify("热点分流", message, ToolTipIcon.Warning);
     }
 
     private void StopHotspotSplit()
     {
-        AppSettings.HotspotSplitEnabled = false;
-        string? err = HotspotSplit.StopAndRestore();
-        if (err != null)
-            Notify("热点分流还原出错", err, ToolTipIcon.Warning);
-        else
-            Notify("热点分流已停止", "网络设置已还原。", ToolTipIcon.Info);
+        bool was = _hotspotSplit.IsApplied;
+        _hotspotSplit.Restore(out string? message);
+        if (message != null)
+            Notify("热点分流", message, ToolTipIcon.Warning);
+        else if (!was)
+            Notify("热点分流", "当前没有生效的分流。", ToolTipIcon.Info);
+    }
+
+    private void OnHotspotSplitAppliedChanged()
+    {
+        if (_exiting)
+            return;
+        Notify(_hotspotSplit.IsApplied ? "IPv4 已切到手机热点" : "IPv4 已回到校园网",
+            _hotspotSplit.IsApplied ? "手机分流已生效，IPv4 不再计入校园网流量。" : "手机分流已停止，IPv4 重新计入校园网。",
+            ToolTipIcon.Info);
     }
 
     private void SetWidgetEnabled(bool enabled)
@@ -347,17 +394,8 @@ internal sealed class TrayApp : ApplicationContext
         if (_exiting)
             return;
 
-        // 热点分流生效时，IPv4 全部走手机热点，不属于校园网计费：
-        // 计费统计归零，也不再触发超速告警（否则会把手机流量误报成校园网计费）。
-        bool hotspotFree = HotspotSplit.IsApplied;
-        if (_lastHotspotFree is { } prevFree && prevFree != hotspotFree)
-        {
-            Notify(hotspotFree ? "IPv4 已切到手机热点" : "IPv4 已回到校园网",
-                hotspotFree ? "手机分流已生效，IPv4 不再计入校园网流量。" : "手机分流已停止，IPv4 重新计入校园网。",
-                ToolTipIcon.Info);
-        }
-        _lastHotspotFree = hotspotFree;
-
+        // 热点分流生效时，IPv4 全部走手机热点，不属于校园网计费：计费统计归零，也不再触发超速告警。
+        bool hotspotFree = _hotspotSplit.IsApplied;
         // Since this run started. Admin: billed IPv4 by the configured rules. User mode: estimated IPv4 download.
         _runBytes = hotspotFree
             ? 0
@@ -389,7 +427,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Text = Tooltip(snap);
         _widget?.SetRates(snap.LastSecond.V4(NetDirection.Recv), snap.LastSecond.V6(NetDirection.Recv), _hot);
 
-        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, AutoLoginNote(), HotspotSplit.IsApplied));
+        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, AutoLoginNote(), _hotspotSplit.IsApplied));
 
         if (_renderPath != null && ++_ticks == 12 && _form != null)
         {
@@ -548,13 +586,20 @@ internal sealed class TrayApp : ApplicationContext
     private void OnNetworkAddressChanged(object? sender, EventArgs e)
     {
         _autoLogin.NetworkChanged();
-        _ui.Post(_ => { if (_campus == null && !_exiting) { _networkDebounce.Stop(); _networkDebounce.Start(); } }, null);
+        _ui.Post(_ =>
+        {
+            _hotspotDebounce.Stop(); _hotspotDebounce.Start();
+            if (_campus == null && !_exiting) { _networkDebounce.Stop(); _networkDebounce.Start(); }
+        }, null);
     }
 
     private void OnNetworkAvailabilityChanged(object? sender, System.Net.NetworkInformation.NetworkAvailabilityEventArgs e)
     {
         if (e.IsAvailable)
+        {
             _autoLogin.NetworkChanged();
+            _ui.Post(_ => { _hotspotDebounce.Stop(); _hotspotDebounce.Start(); }, null);
+        }
     }
 
     /// <summary>"自动登录校园网" submenu: status, on/off, account. Labels refresh when the menu opens.</summary>
@@ -797,7 +842,7 @@ internal sealed class TrayApp : ApplicationContext
             text.AppendLine($"月限额：{ByteFormat.Size(quota)}，已用 {100.0 * status.ActualFlowBytes / quota:F1}%");
         text.AppendLine($"账户余额：{status.BalanceYuan:F2} 元");
         text.AppendLine();
-        if (HotspotSplit.IsApplied)
+        if (_hotspotSplit.IsApplied)
             text.AppendLine($"本次运行（{_since:HH:mm} 起）：已分流到手机热点，IPv4 不计入校园网计费");
         else
             text.AppendLine(Mode == MeterMode.Admin
@@ -884,7 +929,9 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Dispose();
         _icons.Dispose();
         _form?.Dispose();
-        try { HotspotSplit.StopAndRestore(); } catch { }
+        try { _hotspotSplit.Restore(out _); } catch { }
+        _hotspotDebounce.Dispose();
+        _hotspotWatchdog.Dispose();
         ExitThread();
     }
 

@@ -27,6 +27,21 @@ internal static class AppSettings
         set => Set(nameof(HotspotSplitEnabled), value ? 1 : 0);
     }
 
+    /// <summary>热点分流：选中作为 IPv4 出口的第二块网卡（NetworkInterface.Id）；空 = 未选择。</summary>
+    public static string HotspotAdapterId
+    {
+        get
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(KeyPath);
+            return key?.GetValue(nameof(HotspotAdapterId)) as string ?? "";
+        }
+        set
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(KeyPath);
+            key.SetValue(nameof(HotspotAdapterId), value ?? "", RegistryValueKind.String);
+        }
+    }
+
     /// <summary>Rate-alert notifications are off until this local time (kept so "today" survives a restart).</summary>
     public static DateTime AlertsSnoozedUntil
     {
