@@ -508,10 +508,10 @@ internal sealed class HotspotSplitService
         Age = 0,
         NextHopAs = 0,
         Metric1 = 1,
-        Metric2 = uint.MaxValue,
-        Metric3 = uint.MaxValue,
-        Metric4 = uint.MaxValue,
-        Metric5 = uint.MaxValue,
+        Metric2 = 0,
+        Metric3 = 0,
+        Metric4 = 0,
+        Metric5 = 0,
     };
 
     private static uint ToUInt32(string ip) =>
