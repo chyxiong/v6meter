@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
+using V6Meter.Core.Interfaces;
 
 namespace V6Meter.App;
 
@@ -88,18 +89,22 @@ internal sealed class HotspotSplitService
 
     // ---------------------------------------------------------------- adapters
 
+    private List<(string Name, string Description, string Reason)> _excluded = new();
+
     /// <summary>当前可以参与分流的网卡（只读，供菜单/状态使用）。</summary>
     public List<AdapterLink> GetLinks(bool force = false)
     {
         if (!force && _cachedLinks != null && (DateTime.UtcNow - _cachedAt).TotalSeconds < 5)
             return _cachedLinks;
 
+        var excluded = new List<(string, string, string)>();
+        var kinds = BuildInterfaceKinds();
+
         var list = new List<AdapterLink>();
         foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
         {
             if (nic.OperationalStatus != OperationalStatus.Up) continue;
             if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
-            if (IsVirtual(nic)) continue;
 
             IPInterfaceProperties props;
             try { props = nic.GetIPProperties(); }
@@ -108,6 +113,20 @@ internal sealed class HotspotSplitService
             int index = TryIndex(props);
             if (index < 0) continue;
             if (!props.UnicastAddresses.Any(u => u.Address.AddressFamily == AddressFamily.InterNetwork)) continue;
+
+            // 物理网卡判定：优先用 MSFT_NetAdapter 的 ConnectorPresent（与 Get-NetAdapter -Physical 同源）。
+            if (kinds.TryGetValue(index, out var kind)
+                && kind is InterfaceKind.Virtual or InterfaceKind.Tunnel4in6 or InterfaceKind.Loopback)
+            {
+                excluded.Add((nic.Name, nic.Description, kind == InterfaceKind.Virtual ? "虚拟网卡" : "隧道/回环"));
+                continue;
+            }
+            // 名称关键字作为兜底（某些 VPN 驱动会伪装成物理网卡）。
+            if (IsVirtual(nic))
+            {
+                excluded.Add((nic.Name, nic.Description, "虚拟网卡（名称匹配）"));
+                continue;
+            }
 
             var v4 = props.GatewayAddresses
                 .Where(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any))
@@ -126,6 +145,7 @@ internal sealed class HotspotSplitService
             list.Add(new AdapterLink(nic.Id, nic.Name, nic.Description, index, wired,
                 v4 != null, v6 != null, v4, v6));
         }
+        _excluded = excluded;
         _cachedLinks = list;
         _cachedAt = DateTime.UtcNow;
         return list;
@@ -149,10 +169,23 @@ internal sealed class HotspotSplitService
         catch (NetworkInformationException) { return -1; }
     }
 
+    private static Dictionary<int, InterfaceKind> BuildInterfaceKinds()
+    {
+        try
+        {
+            return InterfaceMapBuilder.Build().Interfaces
+                .GroupBy(i => i.Index)
+                .ToDictionary(g => g.Key, g => g.First().Kind);
+        }
+        catch
+        {
+            return new Dictionary<int, InterfaceKind>();
+        }
+    }
+
     /// <summary>
-    /// 校园网网卡：优先“有 IPv6 网关的有线网卡”（校园有线在本场景），其次在排除目标网卡后
-    /// 找 IPv6 网关/唯一候选，最后才看当前 IPv4 默认路由。这样即使上一次分流留下的 metric
-    /// 还没还原，也能正确认出校园网，而不是把热点当校园网。
+    /// 校园网网卡：优先“有 IPv6 网关的有线网卡”，其次在排除目标网卡后找 IPv6 网关/唯一候选，
+    /// 最后才看当前 IPv4 默认路由。
     /// </summary>
     private AdapterLink? FindCampus(List<AdapterLink> links, string? selectedId = null)
     {
@@ -449,6 +482,12 @@ internal sealed class HotspotSplitService
                 : l.HasV4Gateway ? "候选"
                 : "忽略";
             sb.AppendLine($"  [{l.Index}] {l.Name} / {l.Description}  网关v4={(l.V4Gateway ?? "-")}  v6={(l.HasV6Gateway ? "有" : "无")}  {role}");
+        }
+        if (_excluded.Count > 0)
+        {
+            sb.AppendLine("已排除：");
+            foreach (var e in _excluded)
+                sb.AppendLine($"  - {e.Name} / {e.Description}：{e.Reason}");
         }
         sb.AppendLine($"分流状态：{Describe(selectedId, true)}");
         return sb.ToString();
