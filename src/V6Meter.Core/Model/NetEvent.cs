@@ -22,6 +22,8 @@ public enum TrafficCategory
     V6Nat64,
     Virtual,
     Local,
+    /// <summary>IPv4 (or NAT64) that leaves through a non-campus physical interface (phone hotspot).</summary>
+    V4OffCampus,
 }
 
 public readonly record struct TrafficClass(TrafficCategory Category, bool Tunneled = false);

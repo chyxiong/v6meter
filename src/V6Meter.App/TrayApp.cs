@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Security.Principal;
 using System.Text.Json;
@@ -8,6 +8,7 @@ using V6Meter.Core;
 using V6Meter.Core.Alerts;
 using V6Meter.Core.Billing;
 using V6Meter.Core.Campus;
+using V6Meter.Core.Classification;
 using V6Meter.Core.Config;
 using V6Meter.Core.Etw;
 using V6Meter.Core.Formatting;
@@ -170,14 +171,16 @@ internal sealed class TrayApp : ApplicationContext
             ShowMainWindow();
 
         // 热点分流：目标网卡由用户在托盘菜单里显式选择；网络变化时重新评估，
-        // 启动时先收拾上次被强杀可能残留的 metric/路由。
+        // 启动时先收拾上次被强杀可能残留的 metric/路由（普通模式会跳过，保留备份）。
         _hotspotSplit.AppliedChanged += () => _ui.Post(_ => OnHotspotSplitAppliedChanged(), null);
         _hotspotDebounce.Tick += (s, e) => { _hotspotDebounce.Stop(); ApplyHotspotPolicy(notify: false); };
         _hotspotWatchdog.Tick += (s, e) => ApplyHotspotPolicy(notify: false);
         if (renderPath == null)
         {
             _hotspotSplit.RecoverStaleState();
+            _engine.UpdateOptions(BuildOptions());
             _hotspotWatchdog.Start();
+            _ = Task.Run(() => _hotspotSplit.RefreshCampusProbe());
             if (AppSettings.HotspotSplitEnabled)
                 ApplyHotspotPolicy(notify: false);
         }
@@ -276,11 +279,13 @@ internal sealed class TrayApp : ApplicationContext
             bool on = AppSettings.HotspotSplitEnabled;
             string selected = AppSettings.HotspotAdapterId;
             root.Text = _hotspotSplit.IsApplied ? "热点分流（已分流）" : "热点分流";
-            status.Text = _hotspotSplit.Describe(selected, on);
+            status.Text = _hotspotSplit.DescribeFast(selected, on);
+            // 探测校园网需要网络连接，放到后台；本次菜单先用缓存结果。
+            _ = Task.Run(() => { try { _hotspotSplit.RefreshCampusProbe(); } catch { } });
 
             targets.DropDownItems.Clear();
             List<HotspotSplitService.AdapterLink> candidates = new();
-            try { candidates = _hotspotSplit.GetCandidates(selected); } catch { }
+            try { candidates = _hotspotSplit.GetCandidatesCached(selected); } catch { }
             if (candidates.Count == 0)
             {
                 targets.DropDownItems.Add(new ToolStripMenuItem("（未检测到可用的第二块联网网卡）") { Enabled = false });
@@ -329,43 +334,80 @@ internal sealed class TrayApp : ApplicationContext
         return root;
     }
 
+    private int _hotspotBusy;
+
+    /// <summary>热点的探测/切网执行在后台线程，UI 只负责展示，避免菜单/切换时卡住几秒。</summary>
     private void ApplyHotspotPolicy(bool notify)
     {
-        _hotspotSplit.Evaluate(AppSettings.HotspotSplitEnabled, AppSettings.HotspotAdapterId, out string? message);
-        if (notify && message != null)
-            Notify("热点分流", message, ToolTipIcon.Warning);
+        if (Interlocked.Exchange(ref _hotspotBusy, 1) == 1)
+            return;
+        bool enabled = AppSettings.HotspotSplitEnabled;
+        string selected = AppSettings.HotspotAdapterId;
+        _ = Task.Run(() =>
+        {
+            string? message = null;
+            try { _hotspotSplit.Evaluate(enabled, selected, out message); }
+            finally { Interlocked.Exchange(ref _hotspotBusy, 0); }
+            _ui.Post(_ =>
+            {
+                if (notify && message != null)
+                    Notify("热点分流", message, ToolTipIcon.Warning);
+            }, null);
+        });
     }
 
     private void ApplyHotspotNow()
     {
-        var (_, _, error) = _hotspotSplit.Resolve(AppSettings.HotspotAdapterId);
-        if (error != null)
+        _ = Task.Run(() =>
         {
-            Notify("热点分流", error, ToolTipIcon.Warning);
-            return;
-        }
-        _hotspotSplit.Evaluate(true, AppSettings.HotspotAdapterId, out string? message);
-        if (message != null)
-            Notify("热点分流", message, ToolTipIcon.Warning);
+            var (_, _, error) = _hotspotSplit.Resolve(AppSettings.HotspotAdapterId);
+            string? message = error;
+            if (error == null)
+                _hotspotSplit.Evaluate(true, AppSettings.HotspotAdapterId, out message);
+            _ui.Post(_ =>
+            {
+                if (message != null)
+                    Notify("热点分流", message, ToolTipIcon.Warning);
+            }, null);
+        });
     }
 
     private void StopHotspotSplit()
     {
+        AppSettings.HotspotSplitEnabled = false;
         bool was = _hotspotSplit.IsApplied;
-        _hotspotSplit.Restore(out string? message);
-        if (message != null)
-            Notify("热点分流", message, ToolTipIcon.Warning);
-        else if (!was)
-            Notify("热点分流", "当前没有生效的分流。", ToolTipIcon.Info);
+        _ = Task.Run(() =>
+        {
+            _hotspotSplit.Restore(out string? message);
+            _ui.Post(_ =>
+            {
+                if (message != null)
+                    Notify("热点分流", message, ToolTipIcon.Warning);
+                else if (!was)
+                    Notify("热点分流", "当前没有生效的分流。", ToolTipIcon.Info);
+            }, null);
+        });
     }
 
     private void OnHotspotSplitAppliedChanged()
     {
+        // 分流期间校园网 HTTP（自动登录/用量查询）必须绑校园网源地址，否则会从热点探测“已联网”。
+        CampusHttp.BindAddress = _hotspotSplit.IsApplied ? _hotspotSplit.CampusV4Address : null;
+        // 让核心分类层知道哪块网卡才是校园网：热点网卡的 IPv4 不再进入 V4Billed。
+        _engine.UpdateOptions(BuildOptions());
         if (_exiting)
             return;
         Notify(_hotspotSplit.IsApplied ? "IPv4 已切到手机热点" : "IPv4 已回到校园网",
-            _hotspotSplit.IsApplied ? "手机分流已生效，IPv4 不再计入校园网流量。" : "手机分流已停止，IPv4 重新计入校园网。",
+            _hotspotSplit.IsApplied ? "手机分流已生效，热点 IPv4 不计入校园网计费。" : "手机分流已停止，IPv4 重新计入校园网。",
             ToolTipIcon.Info);
+    }
+
+    private ClassifierOptions BuildOptions()
+    {
+        var options = _config.ToClassifierOptions(out _);
+        return _hotspotSplit.IsApplied && _hotspotSplit.CampusIndex is int campusIndex
+            ? options with { CampusInterfaceIndex = campusIndex }
+            : options;
     }
 
     private void SetWidgetEnabled(bool enabled)
@@ -394,25 +436,22 @@ internal sealed class TrayApp : ApplicationContext
         if (_exiting)
             return;
 
-        // 热点分流生效时，IPv4 全部走手机热点，不属于校园网计费：计费统计归零，也不再触发超速告警。
+        // 分流生效时热点网卡的 IPv4 由核心分类层归到 V4OffCampus，不会进入 V4Billed，
+        // 所以这里不再把显示值清零：校园网已用流量保留，断热点也不会把热点流量补算回来。
         bool hotspotFree = _hotspotSplit.IsApplied;
         // Since this run started. Admin: billed IPv4 by the configured rules. User mode: estimated IPv4 download.
-        _runBytes = hotspotFree
-            ? 0
-            : Mode == MeterMode.Admin ? BillingRules.BilledBytes(snap.Total, _config) : snap.Total.V4(NetDirection.Recv);
+        _runBytes = Mode == MeterMode.Admin ? BillingRules.BilledBytes(snap.Total, _config) : snap.Total.V4(NetDirection.Recv);
 
         // Rate alert on billed download. Admin mode names the top process; user mode only has the estimated total.
-        long billedDown = hotspotFree ? 0 : BillingRules.BilledDown(snap.LastSecond, _config);
-        (string Key, string Name)? top = hotspotFree
-            ? null
-            : Mode == MeterMode.User
-                ? ("*", "")
-                : snap.Processes
-                    .Select(p => (p, b: BillingRules.BilledDown(p.LastSecond, _config)))
-                    .Where(x => x.b > 0)
-                    .OrderByDescending(x => x.b)
-                    .Select(x => ((string Key, string Name)?)(x.p.Identity.Key, x.p.Identity.DisplayName))
-                    .FirstOrDefault();
+        long billedDown = BillingRules.BilledDown(snap.LastSecond, _config);
+        (string Key, string Name)? top = Mode == MeterMode.User
+            ? ("*", "")
+            : snap.Processes
+                .Select(p => (p, b: BillingRules.BilledDown(p.LastSecond, _config)))
+                .Where(x => x.b > 0)
+                .OrderByDescending(x => x.b)
+                .Select(x => ((string Key, string Name)?)(x.p.Identity.Key, x.p.Identity.DisplayName))
+                .FirstOrDefault();
         var alert = _rateAlerter.Update(snap.Time, billedDown, top);
         if (alert != null)
             Notify("IPv4 计费流量偏高", (Mode == MeterMode.User
@@ -427,7 +466,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.Text = Tooltip(snap);
         _widget?.SetRates(snap.LastSecond.V4(NetDirection.Recv), snap.LastSecond.V6(NetDirection.Recv), _hot);
 
-        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, AutoLoginNote(), _hotspotSplit.IsApplied));
+        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, AutoLoginNote(), hotspotFree));
 
         if (_renderPath != null && ++_ticks == 12 && _form != null)
         {
@@ -883,6 +922,8 @@ internal sealed class TrayApp : ApplicationContext
         if (JsonSerializer.Serialize(cfg, AppConfig.JsonOptions) == JsonSerializer.Serialize(_config, AppConfig.JsonOptions))
             return;
         var options = cfg.ToClassifierOptions(out var errors);
+        if (_hotspotSplit.IsApplied && _hotspotSplit.CampusIndex is int campusIndex)
+            options = options with { CampusInterfaceIndex = campusIndex };
         _config = cfg;
         _engine.UpdateOptions(options);
         _rateAlerter.ThresholdMiBPerSec = cfg.AlertThresholdMbPerSec;

@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
+using V6Meter.Core.Campus;
 using V6Meter.Core.Interfaces;
 
 namespace V6Meter.App;
@@ -59,7 +60,7 @@ internal sealed class HotspotSplitService
     public sealed record AdapterLink(
         string Id, string Name, string Description, int Index,
         bool IsWired, bool HasV4Gateway, bool HasV6Gateway,
-        string? V4Gateway, string? V6Gateway)
+        string? V4Gateway, string? V6Gateway, string? V4Address = null)
     {
         public string Display => $"{Name}（{Description}）";
     }
@@ -79,6 +80,8 @@ internal sealed class HotspotSplitService
     {
         public string CampusId { get; set; } = "";
         public string CampusName { get; set; } = "";
+        public int CampusIndex { get; set; }
+        public string? CampusV4 { get; set; }
         public string TargetId { get; set; } = "";
         public string TargetName { get; set; } = "";
         /// <summary>接管的是系统上已经存在的分流（例如旧版残留），还原时让 Windows 重算自动 metric。</summary>
@@ -86,6 +89,11 @@ internal sealed class HotspotSplitService
         public List<MetricSnapshot> Originals { get; set; } = new();
         public List<RouteRecord> Routes { get; set; } = new();
     }
+
+    /// <summary>校园网网卡索引（仅分流生效期间有值，供核心计费分类使用）。</summary>
+    public int? CampusIndex => _applied?.CampusIndex;
+    /// <summary>校园网网卡的 IPv4 地址（给 CampusHttp 绑源地址用）。</summary>
+    public string? CampusV4Address => _applied?.CampusV4;
 
     // ---------------------------------------------------------------- adapters
 
@@ -115,14 +123,14 @@ internal sealed class HotspotSplitService
             if (!props.UnicastAddresses.Any(u => u.Address.AddressFamily == AddressFamily.InterNetwork)) continue;
 
             // 物理网卡判定：优先用 MSFT_NetAdapter 的 ConnectorPresent（与 Get-NetAdapter -Physical 同源）。
-            if (kinds.TryGetValue(index, out var kind)
-                && kind is InterfaceKind.Virtual or InterfaceKind.Tunnel4in6 or InterfaceKind.Loopback)
+            bool kindKnown = kinds.TryGetValue(index, out var kind);
+            if (kindKnown && kind is InterfaceKind.Virtual or InterfaceKind.Tunnel4in6 or InterfaceKind.Loopback)
             {
                 excluded.Add((nic.Name, nic.Description, kind == InterfaceKind.Virtual ? "虚拟网卡" : "隧道/回环"));
                 continue;
             }
-            // 名称关键字作为兜底（某些 VPN 驱动会伪装成物理网卡）。
-            if (IsVirtual(nic))
+            // 名称关键字只作为兜底：系统已明确判定为物理网卡时不要因为名字（如 "Hyper-V ..."）误杀。
+            if (!kindKnown && IsVirtual(nic))
             {
                 excluded.Add((nic.Name, nic.Description, "虚拟网卡（名称匹配）"));
                 continue;
@@ -131,6 +139,8 @@ internal sealed class HotspotSplitService
             var v4 = props.GatewayAddresses
                 .Where(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any))
                 .Select(g => g.Address.ToString()).FirstOrDefault();
+            var v4Addr = props.UnicastAddresses
+                .FirstOrDefault(u => u.Address.AddressFamily == AddressFamily.InterNetwork)?.Address.ToString();
             var v6 = props.GatewayAddresses
                 .Where(g => g.Address.AddressFamily == AddressFamily.InterNetworkV6
                             && !g.Address.Equals(IPAddress.IPv6Any)
@@ -143,7 +153,7 @@ internal sealed class HotspotSplitService
                 or NetworkInterfaceType.FastEthernetT;
 
             list.Add(new AdapterLink(nic.Id, nic.Name, nic.Description, index, wired,
-                v4 != null, v6 != null, v4, v6));
+                v4 != null, v6 != null, v4, v6, v4Addr));
         }
         _excluded = excluded;
         _cachedLinks = list;
@@ -183,17 +193,22 @@ internal sealed class HotspotSplitService
         }
     }
 
+    private (int Index, DateTime At)? _campusProbe;
+
     /// <summary>
-    /// 校园网网卡：优先“有 IPv6 网关的有线网卡”，其次在排除目标网卡后找 IPv6 网关/唯一候选，
-    /// 最后才看当前 IPv4 默认路由。
+    /// 校园网网卡：先用“绑定各网卡源地址访问学校认证网关”实测，成功的那块就是校园网；
+    /// 实测不可用时退回原有启发式（有线 + IPv6 网关 → 排除目标后唯一候选 → 当前默认路由）。
     /// </summary>
-    private AdapterLink? FindCampus(List<AdapterLink> links, string? selectedId = null)
+    private AdapterLink? FindCampus(List<AdapterLink> links, string? selectedId = null, bool allowProbe = false)
     {
         if (IsApplied)
         {
             var saved = links.FirstOrDefault(l => IdEquals(l.Id, _applied!.CampusId));
             if (saved != null) return saved;
         }
+
+        var probed = ProbeCampusCached(links, selectedId, allowProbe);
+        if (probed != null) return probed;
 
         var wiredV6 = links.FirstOrDefault(l => l.IsWired && l.HasV6Gateway && !IdEquals(l.Id, selectedId));
         if (wiredV6 != null) return wiredV6;
@@ -216,11 +231,88 @@ internal sealed class HotspotSplitService
                ?? links.FirstOrDefault(l => l.HasV6Gateway && !IdEquals(l.Id, selectedId));
     }
 
+    /// <summary>后台刷新校园网探测结果（菜单打开时调用，避免 UI 线程等待）。</summary>
+    public void RefreshCampusProbe()
+    {
+        var links = GetLinks(force: true);
+        _campusProbe = null;
+        ProbeCampusCached(links, null, allowProbe: true);
+    }
+
+    private AdapterLink? ProbeCampusCached(List<AdapterLink> links, string? selectedId, bool allowProbe)
+    {
+        var now = DateTime.UtcNow;
+        if (_campusProbe is { } cached && (now - cached.At).TotalSeconds < 60)
+        {
+            var hit = links.FirstOrDefault(l => l.Index == cached.Index && !IdEquals(l.Id, selectedId));
+            if (hit != null) return hit;
+        }
+        if (!allowProbe) return null;
+
+        foreach (var l in links
+                     .Where(l => l.V4Address != null && !IdEquals(l.Id, selectedId))
+                     .OrderByDescending(l => l.IsWired))
+        {
+            if (!ProbeCampusPortal(l)) continue;
+            _campusProbe = (l.Index, now);
+            Log($"campus probed: {l.Name}({l.Index}) {l.V4Address}");
+            return l;
+        }
+        return null;
+    }
+
+    /// <summary>把 TCP 连接绑定到该网卡的 IPv4 源地址，再连学校认证网关；能连上才算校园网。</summary>
+    private static bool ProbeCampusPortal(AdapterLink link, int timeoutMs = 600)
+    {
+        if (link.V4Address == null) return false;
+        try
+        {
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            socket.Bind(new IPEndPoint(IPAddress.Parse(link.V4Address), 0));
+            var task = socket.ConnectAsync(new IPEndPoint(IPAddress.Parse(CampusPortal.Gateways[0]), 80));
+            if (!task.Wait(timeoutMs)) return false;
+            return socket.Connected;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>菜单用：只用缓存的网卡列表，不触发 WMI/探测，保证右键菜单不卡。</summary>
+    public List<AdapterLink> GetCandidatesCached(string? selectedId)
+    {
+        var links = _cachedLinks;
+        if (links == null) return new List<AdapterLink>();
+        var campus = FindCampus(links, selectedId, allowProbe: false);
+        return links
+            .Where(l => l.HasV4Gateway && (campus == null || l.Index != campus.Index))
+            .ToList();
+    }
+
+    /// <summary>菜单用：只用缓存判断状态，不做网络探测。</summary>
+    public string DescribeFast(string? selectedId, bool enabled)
+    {
+        if (!IsElevated) return "需要以管理员身份运行（完整模式）";
+        if (IsApplied) return $"已分流：IPv4 → {_applied!.TargetName}，IPv6 → {_applied.CampusName}";
+        if (!enabled) return "未开启（IPv4 走校园网）";
+        var links = _cachedLinks;
+        if (links == null) return "正在检测网卡…";
+        var campus = FindCampus(links, selectedId, allowProbe: false);
+        if (campus == null) return "正在识别校园网…";
+        if (string.IsNullOrWhiteSpace(selectedId)) return "还没有选择手机热点网卡";
+        var target = links.FirstOrDefault(l => IdEquals(l.Id, selectedId));
+        if (target == null) return "选中的手机热点当前未连接";
+        if (target.Index == campus.Index) return "选中的是校园网网卡，请改选手机热点";
+        if (!target.HasV4Gateway) return "选中的网卡没有 IPv4 网关";
+        return "已开启，等待目标网卡连接";
+    }
+
     /// <summary>可选为目标出口的网卡：有 IPv4 网关、且不是校园网网卡。</summary>
     public List<AdapterLink> GetCandidates(string? selectedId)
     {
-        var links = GetLinks(force: true);
-        var campus = FindCampus(links, selectedId);
+        var links = GetLinks(force: false);
+        var campus = FindCampus(links, selectedId, allowProbe: false);
         return links
             .Where(l => l.HasV4Gateway && (campus == null || l.Index != campus.Index))
             .ToList();
@@ -232,9 +324,9 @@ internal sealed class HotspotSplitService
             return (null, null, "需要以管理员身份运行 v6meter（完整模式）才能修改路由。");
 
         var links = GetLinks(force: true);
-        var campus = FindCampus(links, selectedId);
+        var campus = FindCampus(links, selectedId, allowProbe: true);
         if (campus == null)
-            return (null, null, "找不到校园网网卡（需要一块有网关的有线网卡）。");
+            return (null, null, "找不到校园网网卡（认证网关不可达，且没有可用的有线 IPv6 网卡）。");
 
         if (string.IsNullOrWhiteSpace(selectedId))
             return (campus, null, "还没有选择手机热点网卡：托盘菜单 → 热点分流 → 目标网卡。");
@@ -321,14 +413,17 @@ internal sealed class HotspotSplitService
         var state = new AppliedState
         {
             CampusId = campus.Id, CampusName = campus.Name,
+            CampusIndex = campus.Index, CampusV4 = campus.V4Address,
             TargetId = target.Id, TargetName = target.Name,
         };
         try
         {
+            // 只记录/修改校园网网卡：热点网卡的 metric 完全不动，这样即使还原失败，
+            // 拔掉热点后单用校园网也照常能上网。
             var originals = new List<MetricSnapshot>();
-            foreach ((int index, int family) in new[] { (campus.Index, AfInet), (campus.Index, AfInet6), (target.Index, AfInet), (target.Index, AfInet6) })
+            foreach (int family in new[] { AfInet, AfInet6 })
             {
-                var m = ReadMetric(index, family);
+                var m = ReadMetric(campus.Index, family);
                 if (m != null) originals.Add(m);
             }
             state.Originals = originals;
@@ -346,11 +441,9 @@ internal sealed class HotspotSplitService
                 return true;
             }
 
-            // 1) 校园网 IPv4 让位、IPv6 保持优先；目标网卡 IPv4 优先、IPv6 让位。
-            bool campusV4 = WriteMetric(campus.Index, AfInet, 9000, 0);
+            // 1) 只抬高校园网 IPv4 metric（500 足够让热点胜出），IPv6 保持优先；热点网卡不动。
+            bool campusV4 = WriteMetric(campus.Index, AfInet, 500, 0);
             bool campusV6 = WriteMetric(campus.Index, AfInet6, 10, 0);
-            bool targetV4 = WriteMetric(target.Index, AfInet, 5, 0);
-            bool targetV6 = WriteMetric(target.Index, AfInet6, 9000, 0);
 
             // 2) 校园网段仍走校园网关（认证页/内网不受影响）。
             if (campus.V4Gateway != null)
@@ -366,13 +459,13 @@ internal sealed class HotspotSplitService
             if (!WaitForDefaultRoute(target.Index, out int? current))
             {
                 var campusMetric = ReadMetric(campus.Index, AfInet);
-                var targetMetric = ReadMetric(target.Index, AfInet);
                 string detail = $"目标网卡 {target.Index}，当前默认 {current?.ToString() ?? "未知"}；" +
-                                $"校园 v4={campusMetric?.Metric}/{campusMetric?.Automatic}，目标 v4={targetMetric?.Metric}/{targetMetric?.Automatic}；" +
-                                $"写入 campusV4={campusV4} campusV6={campusV6} targetV4={targetV4} targetV6={targetV6}；{_metricError}";
+                                $"校园 v4={campusMetric?.Metric}/{campusMetric?.Automatic}；" +
+                                $"写入 campusV4={campusV4} campusV6={campusV6}；{_metricError}";
                 Rollback(state);
                 Log("apply failed: " + detail);
-                error = "IPv4 默认路由没有切换成功（" + detail + "）。";
+                error = "IPv4 默认路由没有切换成功（" + detail + "）。" +
+                        $"如果当前默认接口 {current?.ToString() ?? "?"} 是 VPN/TUN 虚拟网卡，请先关闭它的全局模式再试。";
                 return false;
             }
 
@@ -446,18 +539,36 @@ internal sealed class HotspotSplitService
     /// <summary>v6meter 上次被强制结束时可能留下了改过的 metric/路由，启动时先还原。</summary>
     public void RecoverStaleState()
     {
+        // 普通模式没有权限改 metric：此时绝不能删备份，否则下次管理员启动也还原不了。
+        if (!IsElevated)
+        {
+            Log("skip stale recovery: not elevated");
+            return;
+        }
         var state = LoadState();
         if (state == null) return;
+        bool ok = true;
         try
         {
             foreach (var r in state.Routes)
                 if (r.Added) DeleteRoute(r.Network, r.Mask, r.NextHop, r.InterfaceIndex);
             foreach (var m in state.Originals)
-                WriteMetric(m.InterfaceIndex, m.Family, m.Metric, m.Automatic);
+                ok &= WriteMetric(m.InterfaceIndex, m.Family, m.Metric, m.Automatic);
         }
-        catch { }
-        DeleteState();
-        _applied = null;
+        catch (Exception ex)
+        {
+            ok = false;
+            Log("stale recovery failed: " + ex.Message);
+        }
+        if (ok)
+        {
+            DeleteState();
+            _applied = null;
+        }
+        else
+        {
+            Log("stale recovery incomplete; keeping state for the next elevated run");
+        }
     }
 
     public string Describe(string? selectedId, bool enabled)
@@ -473,7 +584,7 @@ internal sealed class HotspotSplitService
     {
         var sb = new StringBuilder();
         var links = GetLinks(force: true);
-        var campus = FindCampus(links, selectedId);
+        var campus = FindCampus(links, selectedId, allowProbe: true);
         sb.AppendLine("网卡：");
         foreach (var l in links)
         {

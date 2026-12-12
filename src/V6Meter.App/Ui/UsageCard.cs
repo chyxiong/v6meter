@@ -95,7 +95,7 @@ internal sealed class UsageCard : Card
 
         int titleH = _title.Height;
         string cardTitle = v.HotspotFree
-            ? "本次运行 IPv4（手机·不计费）"
+            ? "本次运行计费 IPv4（校园网）"
             : v.UserMode ? "本次运行 IPv4 下行" : "本次运行计费 IPv4";
         TextRenderer.DrawText(g, cardTitle, _title, new Rectangle(c.X, c.Y, c.Width, titleH), p.Text, Draw.Left);
         string since = v.Since.Date == DateTime.Today ? $"{v.Since:HH:mm} 起" : $"{v.Since:M月d日 HH:mm} 起";

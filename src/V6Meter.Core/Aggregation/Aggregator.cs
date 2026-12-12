@@ -50,7 +50,7 @@ public sealed class Aggregator(ClassifierOptions options)
             if (iface == null)
                 unknownLocal++;
 
-            var c = Classifier.Classify(e, iface?.Kind ?? InterfaceKind.Unknown, Options);
+            var c = Classifier.Classify(e, iface, Options);
             if (c.Category == TrafficCategory.Loopback)
                 continue;
 

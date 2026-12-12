@@ -143,4 +143,36 @@ public class ClassifierTests
         var e = new NetEvent(1, NetDirection.Send, remote.AddressFamily, IPAddress.Parse("fe80::2"), remote, 1);
         Assert.Equal(TrafficCategory.Local, Classifier.Classify(e, InterfaceKind.Physical, Defaults).Category);
     }
+
+    [Fact]
+    public void OffCampus_SecondUplinkIPv4IsNotBilled()
+    {
+        var opts = Defaults with { CampusInterfaceIndex = 5 };
+        var local = IPAddress.Parse("192.168.43.4");
+        var e = new NetEvent(1, NetDirection.Recv, local.AddressFamily, local, IPAddress.Parse("101.6.15.130"), 1000);
+        var wlan = new InterfaceInfo(13, "WLAN", "WiFi", InterfaceKind.Physical);
+        var campus = new InterfaceInfo(5, "以太网", "Ethernet", InterfaceKind.Physical);
+
+        Assert.Equal(TrafficCategory.V4OffCampus, Classifier.Classify(e, wlan, opts).Category);
+        Assert.Equal(TrafficCategory.V4Billed, Classifier.Classify(e, campus, opts).Category);
+    }
+
+    [Fact]
+    public void OffCampus_Nat64IsNotBilled()
+    {
+        var opts = Defaults with { CampusInterfaceIndex = 5 };
+        var local = IPAddress.Parse("2408:8::2");
+        var e = new NetEvent(1, NetDirection.Recv, local.AddressFamily, local, IPAddress.Parse("64:ff9b::6506:f82"), 1000);
+        var wlan = new InterfaceInfo(13, "WLAN", "WiFi", InterfaceKind.Physical);
+        Assert.Equal(TrafficCategory.V4OffCampus, Classifier.Classify(e, wlan, opts).Category);
+    }
+
+    [Fact]
+    public void OffCampus_UnknownLocalStaysBilled()
+    {
+        var opts = Defaults with { CampusInterfaceIndex = 5 };
+        var e = new NetEvent(1, NetDirection.Recv, System.Net.Sockets.AddressFamily.InterNetwork,
+            IPAddress.Parse("192.168.100.111"), IPAddress.Parse("101.6.15.130"), 1000);
+        Assert.Equal(TrafficCategory.V4Billed, Classifier.Classify(e, InterfaceKind.Unknown, opts).Category);
+    }
 }

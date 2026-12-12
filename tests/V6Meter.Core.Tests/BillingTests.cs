@@ -35,6 +35,15 @@ public class BillingRulesTests
     [Fact]
     public void UploadCountsWhenConfigured() =>
         Assert.Equal(1155, BillingRules.BilledBytes(Counters(), new AppConfig { BillingCountsUpload = true }));
+
+    [Fact]
+    public void SecondUplinkBytesAreShownButNotBilled()
+    {
+        var t = Counters();
+        t.Add(TrafficCategory.V4OffCampus, NetDirection.Recv, 2_000_000);
+        Assert.Equal(1050, BillingRules.BilledBytes(t, new AppConfig()));
+        Assert.Equal(2_008_777, t.V4(NetDirection.Recv));
+    }
 }
 
 public class RateAlerterTests
