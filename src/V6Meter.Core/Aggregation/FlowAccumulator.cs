@@ -1,11 +1,15 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using V6Meter.Core.Etw;
+using V6Meter.Core.Hotspot;
 
 namespace V6Meter.Core.Aggregation;
 
 /// <summary>One (process, direction, local, remote) tuple, with addresses as raw ETW bytes.</summary>
-public readonly record struct FlowKey(uint Pid, NetDirection Direction, bool IsV6, UInt128 Saddr, UInt128 Daddr);
+public readonly record struct FlowKey(uint Pid, NetDirection Direction, bool IsV6, UInt128 Saddr, UInt128 Daddr)
+{
+    internal HotspotPeriod? Hotspot { get; init; }
+}
 
 /// <summary>
 /// The only thing the ETW callback touches: sums bytes per flow, in one bucket per second of the event's own
@@ -17,6 +21,14 @@ public readonly record struct FlowKey(uint Pid, NetDirection Direction, bool IsV
 public sealed class FlowAccumulator
 {
     private readonly object _lock = new();
+    private readonly HotspotHistory _hotspot = new();
+
+    internal void SetHotspot(HotspotLink? target, bool recovering, long? timestampQpc = null)
+    {
+        lock (_lock)
+            _hotspot.Change(timestampQpc ?? Stopwatch.GetTimestamp(), target, recovering);
+    }
+
     private readonly Dictionary<long, Dictionary<FlowKey, long>> _buckets = new();
     private readonly Stack<Dictionary<FlowKey, long>> _free = new();
     private Dictionary<FlowKey, long>? _handedOut;
@@ -36,14 +48,16 @@ public sealed class FlowAccumulator
     {
         if (e.Size == 0)
             return;
-        long second = SecondOf(e.TimestampQpc != 0 ? e.TimestampQpc : Stopwatch.GetTimestamp());
-        Add(second, new FlowKey(e.Pid, e.Direction, e.IsV6, e.SaddrRaw, e.DaddrRaw), e.Size);
+        long qpc = e.TimestampQpc != 0 ? e.TimestampQpc : Stopwatch.GetTimestamp();
+        Add(SecondOf(qpc), new FlowKey(e.Pid, e.Direction, e.IsV6, e.SaddrRaw, e.DaddrRaw), e.Size, qpc);
     }
 
-    internal void Add(long second, FlowKey key, long bytes)
+    internal void Add(long second, FlowKey key, long bytes, long? timestampQpc = null)
     {
         lock (_lock)
         {
+            // Attribute before moving late bytes to a different display second.
+            key = key with { Hotspot = _hotspot.At(timestampQpc ?? second * Stopwatch.Frequency) };
             if (second <= _closedThrough)
                 second = _closedThrough + 1; // late for a closed second: count it in the next one
             if (second != _cachedSecond || _cached == null)

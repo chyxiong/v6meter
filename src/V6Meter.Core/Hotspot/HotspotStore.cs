@@ -36,11 +36,13 @@ internal sealed class HotspotStore : IHotspotStore
         var plan = root.TryGetProperty("Originals", out var originals)
             ? FromLegacy(root, originals)
             : root.Deserialize<RestorePlan>();
+        static bool InvalidRoute(CampusRoute r) =>
+            !Guid.TryParse(r.Id, out _) || !HotspotController.CampusNetworks.Contains(r.Network)
+            || !IPAddress.TryParse(r.Gateway, out var ip) || ip.AddressFamily != AddressFamily.InterNetwork;
         if (plan?.Metrics == null || plan.Routes == null ||
             plan.Metrics.Any(m => !Guid.TryParse(m.Id, out _) || m.Before == null ||
                 m.Family is not (AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)) ||
-            plan.Routes.Any(r => !Guid.TryParse(r.Id, out _) || !HotspotController.CampusNetworks.Contains(r.Network)
-                || !IPAddress.TryParse(r.Gateway, out var ip) || ip.AddressFamily != AddressFamily.InterNetwork))
+            plan.Routes.Any(InvalidRoute) || (plan.PendingRoute is { } pending && InvalidRoute(pending)))
             throw new InvalidDataException("热点还原记录不完整，已保留原始记录。");
         return plan;
     }
@@ -48,7 +50,8 @@ internal sealed class HotspotStore : IHotspotStore
     // Previous builds wrote campus v4/v6, then target v4/v6. Never restore by a stale index alone.
     private static RestorePlan FromLegacy(JsonElement root, JsonElement originals)
     {
-        var plan = new RestorePlan([], []);
+        var plan = new RestorePlan([], [],
+            root.TryGetProperty("TargetId", out var idValue) ? idValue.GetString() : null);
         if (root.GetProperty("Adopted").GetBoolean()) return plan; // did not change the system
         string campus = root.GetProperty("CampusId").GetString()!;
         string target = root.GetProperty("TargetId").GetString()!;

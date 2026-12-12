@@ -7,8 +7,33 @@ internal enum HotspotAction { Check, Apply, Stop }
 
 internal static class HotspotCommands
 {
+    public static string WithProxyReminder(string message, IHotspotNetwork network)
+    {
+        try
+        {
+            if (network.HasSystemProxy())
+                return message + "\n代理可能复用旧连接，继续消耗校园网流量。下载大文件前，可在代理软件中关闭旧连接。";
+        }
+        catch (Exception ex)
+        {
+            // An optional hint must never make a successful route change look like a failure.
+            System.Diagnostics.Trace.TraceWarning("System proxy check failed: {0}", ex.GetType().Name);
+        }
+        return message;
+    }
+
     public static bool ShouldApply(this HotspotAction action, bool automatic, bool active) =>
         action == HotspotAction.Apply || (action == HotspotAction.Check && (automatic || active));
+
+    // Only a background wait for a network is expected. Restore errors and route
+    // conflicts need a visible first notification, including on cold start.
+    public static bool ShouldNotifyFailure(this HotspotAction action, Exception error, bool wasActive,
+        bool hasRisk, bool repeated, RecoveryDecision recovery)
+    {
+        if (recovery == RecoveryDecision.Retry) return false;
+        if (action != HotspotAction.Check || recovery == RecoveryDecision.Report) return true;
+        return !repeated && (wasActive || hasRisk || error is not HotspotNetworkNotReadyException);
+    }
 
     public static bool IsWriter(string action) => action is "start" or "stop" or "repair";
 
@@ -19,10 +44,12 @@ internal static class HotspotCommands
         {
             case "start":
                 await controller.EvaluateAsync(true, targetId).ConfigureAwait(false);
-                return $"已分流到 {controller.Active!.Target.Name}。";
+                return WithProxyReminder($"已分流到 {controller.Active!.Target.Name}。", network);
             case "stop":
             case "repair":
-                return controller.Restore() ? "已还原分流设置。" : "没有需要还原的分流设置。";
+                var message = controller.Restore() ? "已还原分流设置。" : "没有需要还原的分流设置。";
+                var warning = controller.CheckAfterStop(targetId, explicitStop: true);
+                return warning == null ? message : $"{message}\n{warning.Title}。{warning.Message}";
             case "diag":
             case "status":
                 break;
@@ -42,7 +69,7 @@ internal static class HotspotCommands
                     result.AppendLine($"  IPv6 {network.ReadMetric(link.Id, AddressFamily.InterNetworkV6)}");
             }
         }
-        foreach (string dest in new[] { HotspotController.Internet4, HotspotController.Internet6, "172.18.3.3", "210.45.0.1" })
+        foreach (string dest in HotspotController.PublicV4.Concat(HotspotController.PublicV6).Concat(HotspotController.CampusSamples))
         {
             try { result.AppendLine($"{dest} → [{network.BestInterface(dest)}]"); }
             catch (Exception ex) { result.AppendLine($"{dest} → {ex.Message}"); }

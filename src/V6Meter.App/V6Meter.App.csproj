@@ -12,12 +12,12 @@
     <AssemblyTitle>v6meter 校园网 IPv4/IPv6 流量监控</AssemblyTitle>
     <Product>v6meter</Product>
     <Description>v6meter 校园网 IPv4/IPv6 流量监控</Description>
-    <Version>1.1.0</Version>
+    <Version>1.2.0-beta.1</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationIcon>app.ico</ApplicationIcon>
   </PropertyGroup>
 
-  <!-- Release is one self-contained exe (see build/publish.ps1). TraceEvent and SQLite carry native DLLs,
+  <!-- Both single-file releases (see build/publish.ps1) include native dependencies,
        which must be bundled too. Not compressed: ~119 MB on disk, but the assemblies are mapped from the file
        instead of being unpacked into private memory (measured ~18 MB vs ~68 MB resident). -->
   <PropertyGroup>

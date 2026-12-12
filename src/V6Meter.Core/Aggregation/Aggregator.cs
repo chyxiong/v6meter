@@ -1,7 +1,6 @@
 using V6Meter.Core.Classification;
 using V6Meter.Core.Etw;
 using V6Meter.Core.Interfaces;
-using V6Meter.Core.Hotspot;
 using V6Meter.Core.Model;
 using V6Meter.Core.Processes;
 
@@ -29,7 +28,6 @@ public sealed record SecondResult(
 public sealed class Aggregator(ClassifierOptions options)
 {
     private readonly Dictionary<string, ProcessStats> _processes = new();
-    internal HotspotHistory Hotspot { get; } = new();
 
     public ClassifierOptions Options { get; set; } = options;
     public TrafficCounters Total { get; } = new();
@@ -44,7 +42,6 @@ public sealed class Aggregator(ClassifierOptions options)
         var second = new TrafficCounters();
         var byIf = new Dictionary<int, InterfaceBytes>();
         int unknownLocal = 0;
-        var target = Hotspot.At(atSecond);
 
         foreach (var (key, bytes) in flows)
         {
@@ -54,6 +51,7 @@ public sealed class Aggregator(ClassifierOptions options)
                 unknownLocal++;
 
             // An unplugged adapter can already be missing when the final ETW bucket closes.
+            var target = key.Hotspot?.Target;
             bool viaHotspot = target != null && (iface == null || iface.Index == target.Index)
                 && target.Addresses.Contains(IpRanges.Normalize(e.LocalAddr));
             var c = Classifier.Classify(e, iface?.Kind ?? InterfaceKind.Unknown, Options, viaHotspot);

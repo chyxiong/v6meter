@@ -20,6 +20,41 @@ internal sealed class WindowsHotspotNetwork : IHotspotNetwork
         }
     }
 
+    // Read the active Windows connection's settings afresh. Auto-detect alone does
+    // not establish that a proxy exists. Do not run PAC scripts or contact the network.
+    public bool HasSystemProxy()
+    {
+        if (!WinHttpGetIEProxyConfigForCurrentUser(out var config)) return false;
+        try
+        {
+            return !string.IsNullOrWhiteSpace(Marshal.PtrToStringUni(config.Proxy))
+                || !string.IsNullOrWhiteSpace(Marshal.PtrToStringUni(config.AutoConfigUrl));
+        }
+        finally
+        {
+            if (config.Proxy != 0) GlobalFree(config.Proxy);
+            if (config.ProxyBypass != 0) GlobalFree(config.ProxyBypass);
+            if (config.AutoConfigUrl != 0) GlobalFree(config.AutoConfigUrl);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProxyConfig
+    {
+        public int AutoDetect;
+        public nint AutoConfigUrl, Proxy, ProxyBypass;
+    }
+
+    [DllImport("winhttp.dll")]
+    private static extern bool WinHttpGetIEProxyConfigForCurrentUser(out ProxyConfig config);
+
+    [DllImport("kernel32.dll")]
+    private static extern nint GlobalFree(nint memory);
+
+    public IReadOnlySet<int> VirtualInterfaces() => InterfaceMapBuilder.Build().Interfaces
+        .Where(i => i.Kind is InterfaceKind.Virtual or InterfaceKind.Tunnel4in6)
+        .Select(i => i.Index).ToHashSet();
+
     public IReadOnlyList<HotspotLink> Links()
     {
         var map = InterfaceMapBuilder.Build();
@@ -46,6 +81,18 @@ internal sealed class WindowsHotspotNetwork : IHotspotNetwork
             catch (NetworkInformationException) { } // e.g. a USB device just detached
         }
         return result;
+    }
+
+    public (int Index, string Name)? ConnectedAdapter(string id)
+    {
+        // The phone can be IPv6-only now, or have a new interface index after USB reconnect.
+        var nic = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n =>
+            n.Id.Equals(id, StringComparison.OrdinalIgnoreCase) && n.OperationalStatus == OperationalStatus.Up);
+        if (nic == null) return null;
+        var props = nic.GetIPProperties();
+        int index = nic.Supports(NetworkInterfaceComponent.IPv4)
+            ? props.GetIPv4Properties().Index : props.GetIPv6Properties().Index;
+        return (index, nic.Name);
     }
 
     public async Task<bool> IsCampusAsync(HotspotLink link, CancellationToken ct)
@@ -103,7 +150,7 @@ internal sealed class WindowsHotspotNetwork : IHotspotNetwork
         row.Prefix = SockAddr.Parse(route.Network);
         row.PrefixLength = 16;
         row.NextHop = SockAddr.Parse(route.Gateway);
-        row.Metric = 1; // MIB_IPFORWARD_ROW2 uses an offset from the interface metric.
+        row.Metric = route.AppliedMetric ?? 1; // MIB_IPFORWARD_ROW2 uses an offset from the interface metric.
         row.Protocol = 3; // MIB_IPPROTO_NETMGMT
         return row;
     }
@@ -114,7 +161,9 @@ internal sealed class WindowsHotspotNetwork : IHotspotNetwork
         int rc = GetIpForwardEntry2(ref row);
         if (rc is 1168 or 2) return false; // ERROR_NOT_FOUND / ERROR_FILE_NOT_FOUND
         Check(rc);
-        return true;
+        // Preflight and legacy records only have a route key. New records also
+        // preserve an administrator's replacement with a different metric or protocol.
+        return route.AppliedMetric == null || (row.Metric == route.AppliedMetric && row.Protocol == 3);
     }
 
     public void AddRoute(CampusRoute route)

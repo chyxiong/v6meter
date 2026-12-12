@@ -298,7 +298,9 @@ internal sealed partial class TrayApp : ApplicationContext
         _tray.Text = Tooltip(snap);
         _widget?.SetRates(snap.LastSecond.V4(NetDirection.Recv), snap.LastSecond.V6(NetDirection.Recv), _hot);
 
-        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, AutoLoginNote(), _hotspot.Active != null));
+        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt,
+            QuotaBytes, AutoLoginNote(), _hotspot.Active != null && !_hotspotRecovery.Pending,
+            HotspotBanner));
 
         if (_renderPath != null && ++_ticks == 12 && _form != null)
         {
@@ -760,7 +762,7 @@ internal sealed partial class TrayApp : ApplicationContext
         if (e.Mode == PowerModes.Resume)
         {
             _engine.NotifyResumed();
-            ScheduleHotspotCheck();
+            ScheduleHotspotCheck(resumed: true);
             _autoLogin.NetworkChanged();
         }
     }

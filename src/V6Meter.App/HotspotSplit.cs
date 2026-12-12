@@ -12,17 +12,21 @@ internal sealed partial class TrayApp
     private readonly System.Windows.Forms.Timer _hotspotWatchdog = new() { Interval = 30_000 };
     private CancellationTokenSource? _hotspotAttempt;
     private string? _hotspotError;
+    private string? HotspotBanner => _hotspotWarning?.Message ??
+        (_hotspotRecovery.Pending ? "正在恢复热点分流…" : _hotspotError);
+    private HotspotWarning? _hotspotWarning;
+    private readonly HotspotRecovery _hotspotRecovery = new();
 
     private bool CanSplit => _renderPath == null && Mode == MeterMode.Admin;
+    private bool NeedsHotspotCheck => AppSettings.HotspotSplitEnabled || _hotspot.Active != null
+        || _hotspotError != null || _hotspotWarning != null;
 
     private void StartHotspot()
     {
         if (!IsElevated) return;
-        _hotspot.Changed += split =>
-        {
-            if (_engine is MeterEngine engine) engine.SetHotspot(split?.Target);
-            _autoLogin.NetworkChanged();
-        };
+        _hotspot.Changed += _ => _autoLogin.NetworkChanged();
+        if (_engine is MeterEngine engine)
+            _hotspot.AccountingChanged += engine.SetHotspot;
         _hotspotDebounce.Tick += async (_, _) =>
         {
             _hotspotDebounce.Stop();
@@ -30,7 +34,7 @@ internal sealed partial class TrayApp
         };
         _hotspotWatchdog.Tick += async (_, _) =>
         {
-            if (AppSettings.HotspotSplitEnabled || _hotspot.Active != null || _hotspotError != null)
+            if (NeedsHotspotCheck)
                 await UpdateHotspotAsync();
         };
         _hotspotWatchdog.Start();
@@ -38,18 +42,33 @@ internal sealed partial class TrayApp
         _ = UpdateHotspotAsync();
     }
 
-    private void ScheduleHotspotCheck() => _ui.Post(_ =>
+    private void ScheduleHotspotCheck(bool resumed = false) => _ui.Post(_ =>
     {
-        if (_exiting || !CanSplit || (!AppSettings.HotspotSplitEnabled && _hotspot.Active == null && _hotspotError == null))
+        if (_exiting || !IsElevated || !NeedsHotspotCheck)
             return;
-        _hotspotDebounce.Stop();
+        if (resumed && AppSettings.HotspotSplitEnabled && (_hotspot.Active != null || _hotspotRecovery.Pending))
+            _hotspotRecovery.Begin(Environment.TickCount64);
+        // Repeated address changes must not postpone a scheduled recovery check.
+        if (!_hotspotRecovery.Pending) _hotspotDebounce.Stop();
         _hotspotDebounce.Start();
     }, null);
+
+    private RecoveryDecision CheckRecovery(Exception? error = null)
+    {
+        var decision = _hotspotRecovery.Check(Environment.TickCount64, _hotspot.Active != null, error);
+        if (decision == RecoveryDecision.Retry)
+            _hotspotDebounce.Start();
+        return decision;
+    }
 
     private async Task UpdateHotspotAsync(HotspotAction action = HotspotAction.Check)
     {
         if (_exiting || _renderPath != null || !IsElevated) return;
-        if (action != HotspotAction.Check) _hotspotAttempt?.Cancel();
+        if (action != HotspotAction.Check)
+        {
+            _hotspotRecovery.Cancel();
+            _hotspotAttempt?.Cancel();
+        }
         await _hotspotGate.WaitAsync();
         try
         {
@@ -60,15 +79,33 @@ internal sealed partial class TrayApp
             string target = AppSettings.HotspotAdapterId;
             using var attempt = new CancellationTokenSource();
             _hotspotAttempt = attempt;
+            var previousWarning = _hotspotWarning;
             try
             {
-                await Task.Run(() => _hotspot.EvaluateAsync(enabled, target, attempt.Token,
-                    allowMissingTarget: action == HotspotAction.Check));
+                string? activeMessage = null;
+                _hotspotWarning = await Task.Run(async () =>
+                {
+                    await _hotspot.EvaluateAsync(enabled, target, attempt.Token,
+                        allowMissingTarget: action == HotspotAction.Check,
+                        automatic: automatic && action == HotspotAction.Check);
+                    if (_hotspot.Active is { } split && (before != split || action == HotspotAction.Apply))
+                        activeMessage = HotspotCommands.WithProxyReminder(
+                            $"公网 IPv4 → {split.Target.Name}，IPv6 → {split.Campus.Name}。", _hotspotNetwork);
+                    return _hotspot.CheckAfterStop(target, explicitStop: action == HotspotAction.Stop);
+                });
                 _hotspotError = null;
-                if (_exiting) return;
-                if (_hotspot.Active is { } split && (before != split || action == HotspotAction.Apply))
-                    Notify("热点分流已生效", $"IPv4 → {split.Target.Name}，IPv6 → {split.Campus.Name}。", ToolTipIcon.Info);
-                else if (_hotspot.Active == null && (before != null || action == HotspotAction.Stop))
+                if (_exiting || attempt.IsCancellationRequested) return;
+                var recovery = CheckRecovery();
+                if (recovery == RecoveryDecision.Retry) return;
+                bool report = recovery == RecoveryDecision.Report;
+                if (activeMessage != null)
+                    Notify("热点分流已生效", activeMessage, ToolTipIcon.Info);
+                else if (_hotspotWarning is { } warning)
+                {
+                    if (report || warning != previousWarning || action == HotspotAction.Stop)
+                        Notify(warning.Title, warning.Message, ToolTipIcon.Warning);
+                }
+                else if (_hotspot.Active == null && (report || before != null || action == HotspotAction.Stop))
                     Notify("热点分流已停止", automatic && enabled
                         ? "已还原网络设置，等待热点重新连接。"
                         : "已还原本工具修改的设置。", ToolTipIcon.Info);
@@ -76,10 +113,20 @@ internal sealed partial class TrayApp
             catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
             catch (Exception ex)
             {
-                if (!_exiting && (action != HotspotAction.Check || before != null || !enabled || ex is not InvalidOperationException)
-                    && (_hotspotError != ex.Message || action != HotspotAction.Check))
-                    Notify("热点分流未生效", ex.Message, ToolTipIcon.Warning);
-                _hotspotError = ex.Message;
+                // A failed reapply (for example, loss of campus Wi-Fi) can leave the phone as the only exit.
+                _hotspotWarning = await Task.Run(() => _hotspot.CheckAfterStop(target));
+                if (_exiting) return;
+                var recovery = CheckRecovery(ex);
+                if (recovery == RecoveryDecision.Retry) return;
+                bool repeated = _hotspotError == ex.Message && _hotspotWarning == previousWarning;
+                if (action.ShouldNotifyFailure(ex, before != null, _hotspotWarning != null, repeated, recovery))
+                {
+                    _hotspotError = ex.Message;
+                    Notify("热点分流未生效", _hotspotWarning == null ? ex.Message
+                        : $"{_hotspotWarning.Message}\n{ex.Message}", ToolTipIcon.Warning);
+                }
+                else if (!repeated)
+                    _hotspotError = null;
             }
         }
         finally
@@ -101,10 +148,15 @@ internal sealed partial class TrayApp
         owner.Opening += (_, _) =>
         {
             var active = _hotspot.Active;
-            root.Text = active == null ? "热点分流" : "热点分流（已分流）";
-            status.Text = !CanSplit ? "需要管理员完整模式" : _hotspotAttempt != null ? "正在检查网络…"
+            root.Text = _hotspotRecovery.Pending ? "热点分流（恢复中）"
+                : active != null ? "热点分流（已分流）"
+                : _hotspotWarning != null ? "热点分流（请检查出口）" : "热点分流";
+            status.Text = _hotspotRecovery.Pending ? "正在恢复热点分流…"
+                : _hotspotAttempt != null ? "正在检查网络…"
                 : active != null ? $"IPv4 → {active.Target.Name}，IPv6 → {active.Campus.Name}"
-                : _hotspotError ?? (AppSettings.HotspotSplitEnabled ? "等待连接" : "未开启");
+                : _hotspotWarning?.Title ?? _hotspotError ?? (!CanSplit ? "需要管理员完整模式"
+                    : AppSettings.HotspotSplitEnabled ? "等待连接" : "未开启");
+            status.ToolTipText = _hotspotWarning?.Message ?? "";
             toggle.Checked = AppSettings.HotspotSplitEnabled;
             targets.Enabled = apply.Enabled = toggle.Enabled = CanSplit;
             stop.Enabled = IsElevated && _renderPath == null;
@@ -167,12 +219,23 @@ internal sealed partial class TrayApp
 
     private async Task ShutdownHotspotAsync()
     {
+        _hotspotRecovery.Cancel();
         _hotspotDebounce.Dispose();
         _hotspotWatchdog.Dispose();
         if (_renderPath != null || !IsElevated) return;
         _hotspotAttempt?.Cancel();
         await _hotspotGate.WaitAsync();
-        try { await Task.Run(_hotspot.Restore); }
+        try
+        {
+            var warning = await Task.Run(() =>
+            {
+                _hotspot.Restore();
+                return _hotspot.CheckAfterStop(AppSettings.HotspotAdapterId);
+            });
+            // The tray icon disappears on exit, so a balloon here would be lost.
+            if (warning != null)
+                MessageBox.Show(warning.Message, warning.Title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
         catch (Exception ex)
         {
             MessageBox.Show($"请下次以管理员身份启动以重试还原。\n{ex.Message}", "热点分流还原失败",

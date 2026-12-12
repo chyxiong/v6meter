@@ -13,7 +13,8 @@ namespace V6Meter.App;
 /// <param name="RunBytes">Admin: billed IPv4 since start. User mode: estimated IPv4 download since start.</param>
 /// <param name="Campus">The last campus query this run, if any (its flow is already the actual, ×2, figure).</param>
 /// <param name="LoginNote">A campus auto-login problem worth showing on the card, if any.</param>
-internal sealed record UsageView(long RunBytes, DateTime Since, bool UserMode, CampusStatus? Campus, DateTime CampusAt, long QuotaBytes, string? LoginNote = null, bool HotspotActive = false);
+internal sealed record UsageView(long RunBytes, DateTime Since, bool UserMode, CampusStatus? Campus, DateTime CampusAt,
+    long QuotaBytes, string? LoginNote = null, bool HotspotActive = false, string? HotspotWarning = null);
 
 /// <summary>
 /// Main window. Everything except the process table is custom-painted (no per-value child controls),
@@ -223,6 +224,8 @@ internal sealed class MainForm : Form
         var hints = new List<string>();
         if (usage.HotspotActive)
             hints.Add("热点分流中，计费用量已排除热点流量");
+        else if (usage.HotspotWarning != null)
+            hints.Add(usage.HotspotWarning);
         if (_proxySeen)
             hints.Add(ProxyHint);
         if (snap.Interfaces.HasHyperVExternal)

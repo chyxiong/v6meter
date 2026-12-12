@@ -14,8 +14,9 @@ internal sealed record HotspotLink(string Id, int Index, string Name, string Gat
 internal sealed record Split(HotspotLink Campus, HotspotLink Target);
 internal sealed record Metric(uint Value, bool Automatic);
 internal sealed record MetricChange(string Id, AddressFamily Family, Metric Before, uint Applied);
-internal sealed record CampusRoute(string Id, string Network, string Gateway);
-internal sealed record RestorePlan(List<MetricChange> Metrics, List<CampusRoute> Routes);
+internal sealed record CampusRoute(string Id, string Network, string Gateway, uint? AppliedMetric = null);
+internal sealed record RestorePlan(List<MetricChange> Metrics, List<CampusRoute> Routes, string? TargetId = null,
+    CampusRoute? PendingRoute = null);
 
 internal interface IHotspotStore
 {
@@ -26,7 +27,10 @@ internal interface IHotspotStore
 internal interface IHotspotNetwork
 {
     bool Elevated { get; }
+    bool HasSystemProxy();
+    IReadOnlySet<int> VirtualInterfaces();
     IReadOnlyList<HotspotLink> Links();
+    (int Index, string Name)? ConnectedAdapter(string id);
     Task<bool> IsCampusAsync(HotspotLink link, CancellationToken ct);
     int BestInterface(string destination);
     Metric ReadMetric(string id, AddressFamily family);
@@ -41,14 +45,33 @@ internal sealed class HotspotController(IHotspotNetwork net, IHotspotStore store
 {
     internal const string Internet4 = "1.1.1.1";
     internal const string Internet6 = "2606:4700:4700::1111";
+    internal static readonly string[] PublicV4 = [Internet4, "8.8.8.8"];
+    internal static readonly string[] PublicV6 = [Internet6, "2001:4860:4860::8888"];
+    internal static readonly string[] CampusSamples = ["172.18.3.3", "172.18.2.2", "210.45.0.1"];
     internal static readonly string[] CampusNetworks = ["172.18.0.0", "210.45.0.0"];
 
     private volatile Split? _active;
+    // null = no stop to check. An empty ID indicates a backup from before TargetId was saved.
+    private string? _restoredTargetId;
     public Split? Active => _active;
     public event Action<Split?>? Changed;
+    public event Action<HotspotLink?, bool>? AccountingChanged;
+    private HotspotLink? _accountingTarget;
+
+    private void SetAccounting(HotspotLink? target, bool recovering = false)
+    {
+        if (target == null && _accountingTarget == null) return;
+        _accountingTarget = target;
+        AccountingChanged?.Invoke(target, recovering);
+    }
 
     private void Publish(Split? split)
     {
+        if (split != null)
+        {
+            _restoredTargetId = null;
+            SetAccounting(split.Target);
+        }
         if (_active == split) return;
         _active = split;
         Changed?.Invoke(split);
@@ -60,17 +83,15 @@ internal sealed class HotspotController(IHotspotNetwork net, IHotspotStore store
     }
 
     // These are OS route lookups. They do not send any packets to the sample destinations.
+    private bool AllVia(string[] samples, int index) => samples.All(ip => net.BestInterface(ip) == index);
+
     private bool Routed(Split split) =>
-        net.BestInterface(Internet4) == split.Target.Index &&
-        net.BestInterface("8.8.8.8") == split.Target.Index &&
-        net.BestInterface(Internet6) == split.Campus.Index &&
-        net.BestInterface("2001:4860:4860::8888") == split.Campus.Index &&
-        net.BestInterface("172.18.3.3") == split.Campus.Index &&
-        net.BestInterface("172.18.2.2") == split.Campus.Index &&
-        net.BestInterface("210.45.0.1") == split.Campus.Index;
+        AllVia(PublicV4, split.Target.Index) &&
+        AllVia(PublicV6, split.Campus.Index) &&
+        AllVia(CampusSamples, split.Campus.Index);
 
     public async Task EvaluateAsync(bool enabled, string targetId, CancellationToken ct = default,
-        bool allowMissingTarget = false)
+        bool allowMissingTarget = false, bool automatic = false)
     {
         RequireAdmin();
         if (!enabled)
@@ -79,15 +100,33 @@ internal sealed class HotspotController(IHotspotNetwork net, IHotspotStore store
             return;
         }
 
+        try
+        {
+            await ReconcileAsync(targetId, ct, allowMissingTarget, automatic).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not HotspotNetworkNotReadyException)
+        {
+            SetAccounting(null);
+            throw;
+        }
+    }
+
+    private async Task ReconcileAsync(string targetId, CancellationToken ct, bool allowMissingTarget, bool automatic)
+    {
         IReadOnlyList<HotspotLink> links;
         if (_active is { } current)
         {
             try
             {
                 links = net.Links();
-                if (current.Target.Id.Equals(targetId, StringComparison.OrdinalIgnoreCase)
-                    && links.Any(current.Campus.Matches) && links.Any(current.Target.Matches) && Routed(current))
+                bool sameTarget = current.Target.Id.Equals(targetId, StringComparison.OrdinalIgnoreCase)
+                    && links.Any(current.Target.Matches);
+                if (sameTarget && links.Any(current.Campus.Matches) && Routed(current))
                     return;
+                if (automatic && sameTarget)
+                    SetAccounting(current.Target, recovering: true);
+                else
+                    SetAccounting(null);
             }
             catch
             {
@@ -96,11 +135,14 @@ internal sealed class HotspotController(IHotspotNetwork net, IHotspotStore store
             }
         }
 
-        // Also covers an interrupted apply from a previous process. Never overwrite pending work.
-        Restore();
+        // A second retry must not renew the grace period. The metering clock expires it
+        // independently even if the next network check stalls or never runs.
+        if (!automatic) SetAccounting(null);
+        RestoreRoutes();
         ct.ThrowIfCancellationRequested();
         links = net.Links();
         var target = links.FirstOrDefault(l => l.Id.Equals(targetId, StringComparison.OrdinalIgnoreCase));
+        if (target == null || _accountingTarget?.Matches(target) != true) SetAccounting(null);
         if (target == null)
         {
             // A background check may see the phone unplugged. Restore above must still succeed.
@@ -108,61 +150,78 @@ internal sealed class HotspotController(IHotspotNetwork net, IHotspotStore store
             throw new InvalidOperationException("请连接并选择有 IPv4 网关的热点网卡。");
         }
         var candidates = links.Where(l => l.Index != target.Index && l.HasV6Gateway).ToArray();
-        var checks = await Task.WhenAll(candidates.Select(l => net.IsCampusAsync(l, ct))).ConfigureAwait(false);
+        // A TUN can install more specific routes than the physical default routes.
+        // Do not cycle metrics and rollback on every automatic check while it owns a sample.
+        if (candidates.Length > 0 && net.VirtualInterfaces().Overlaps(PublicV4.Concat(PublicV6).Select(net.BestInterface)))
+            throw new InvalidOperationException("虚拟网卡正在接管公网流量，无法确认分流出口。请暂停 TUN 或 VPN 后重试。");
+
+        // A saved WLAN adapter may now be connected to campus instead of the phone.
+        // Probe it even if it has no IPv6 gateway. These requests never sign in.
+        var checks = await Task.WhenAll(candidates.Append(target).Select(l => net.IsCampusAsync(l, ct))).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
+        if (checks[^1])
+            throw new InvalidOperationException("所选热点网卡也能访问校园网认证页，请重新选择手机热点网卡。");
+        var latest = net.Links();
+        if (!latest.Any(target.Matches))
+        {
+            SetAccounting(null);
+            throw new HotspotNetworkNotReadyException("检测期间网络已变化，请重新尝试。");
+        }
         var verified = candidates.Where((_, i) => checks[i]).ToList();
-        if (verified.Count != 1)
-            throw new InvalidOperationException(verified.Count == 0
-                ? "未找到能访问学校认证页并具有 IPv6 网关的校园网卡。" : "有多块网卡可访问校园网，无法确定使用哪一块。");
+        if (verified.Count == 0)
+            throw new HotspotNetworkNotReadyException("未找到能访问学校认证页并具有 IPv6 网关的校园网卡。");
+        if (verified.Count > 1)
+            throw new InvalidOperationException("有多块网卡可访问校园网，无法确定使用哪一块。");
         var split = new Split(verified[0], target);
         // Probing can take several seconds. A reconnect may already have recycled an index.
-        var latest = net.Links();
-        if (!latest.Any(split.Campus.Matches) || !latest.Any(split.Target.Matches))
-            throw new InvalidOperationException("检测期间网络已变化，请重新尝试。");
+        if (!latest.Any(split.Campus.Matches))
+            throw new HotspotNetworkNotReadyException("检测期间网络已变化，请重新尝试。");
         await ApplyAsync(split, ct).ConfigureAwait(false);
     }
 
     private async Task ApplyAsync(Split split, CancellationToken ct)
     {
         var campus = split.Campus;
-        var plan = new RestorePlan([], []);
+        var plan = new RestorePlan([], [], split.Target.Id);
+        var metrics = new List<MetricChange>();
         void PlanMetric(AddressFamily family, uint value)
         {
             var before = net.ReadMetric(campus.Id, family);
             if (before != new Metric(value, false))
-                plan.Metrics.Add(new(campus.Id, family, before, value));
+                metrics.Add(new(campus.Id, family, before, value));
         }
 
-        // Leave the phone (often a removable USB device) alone. A pre-existing IPv4 preference
-        // does not imply anything about the IPv6 or campus routes.
-        if (net.BestInterface(Internet4) != split.Target.Index)
+        // Equal-cost defaults may choose a different adapter for each destination.
+        // Use the same samples as verification and only change the campus adapter.
+        if (!AllVia(PublicV4, split.Target.Index))
             PlanMetric(AddressFamily.InterNetwork, 9000);
-        if (net.BestInterface(Internet6) != campus.Index)
+        if (!AllVia(PublicV6, campus.Index))
             PlanMetric(AddressFamily.InterNetworkV6, 1);
-        foreach (string prefix in CampusNetworks)
-        {
-            var route = new CampusRoute(campus.Id, prefix, campus.Gateway);
-            if (!net.HasRoute(route)) plan.Routes.Add(route);
-        }
-
         ct.ThrowIfCancellationRequested();
         store.Save(plan);
         try
         {
-            foreach (var route in plan.Routes.ToArray())
+            foreach (string prefix in CampusNetworks)
             {
-                try { net.AddRoute(route); }
-                catch
-                {
-                    // Another program may have inserted the same route since our lookup.
-                    plan.Routes.Remove(route);
-                    store.Save(plan);
-                    throw;
-                }
+                ct.ThrowIfCancellationRequested();
+                var route = new CampusRoute(campus.Id, prefix, campus.Gateway);
+                if (net.HasRoute(route)) continue;
+                route = route with { AppliedMetric = 1 };
+
+                // A pending entry is not proof of ownership. Only promote it after success.
+                store.Save(plan with { PendingRoute = route });
+                net.AddRoute(route);
+                plan.Routes.Add(route);
+                store.Save(plan);
                 if (!net.HasRoute(route)) throw new InvalidOperationException($"未能添加校园网路由 {route.Network}/16。");
             }
-            foreach (var change in plan.Metrics)
+            foreach (var change in metrics)
+            {
+                ct.ThrowIfCancellationRequested();
+                plan.Metrics.Add(change);
+                store.Save(plan);
                 SetChecked(change.Id, change.Family, new Metric(change.Applied, false));
+            }
 
             for (int attempt = 0; attempt < 8; attempt++)
             {
@@ -178,7 +237,8 @@ internal sealed class HotspotController(IHotspotNetwork net, IHotspotStore store
         }
         catch
         {
-            Restore();
+            // The last save may itself have failed. The live plan knows which adds succeeded.
+            Rollback(plan);
             throw;
         }
     }
@@ -194,9 +254,20 @@ internal sealed class HotspotController(IHotspotNetwork net, IHotspotStore store
     public bool Restore()
     {
         RequireAdmin();
+        SetAccounting(null);
+        return RestoreRoutes();
+    }
+
+    private bool RestoreRoutes()
+    {
         Publish(null);
         if (store.Load() is not { } plan) return false;
+        Rollback(plan);
+        return true;
+    }
 
+    private void Rollback(RestorePlan plan)
+    {
         // Restore independent entries even if one adapter is missing. A failed or interrupted
         // restore can be safely retried. Do not undo subsequent manual metric changes.
         var errors = new List<string>();
@@ -221,9 +292,33 @@ internal sealed class HotspotController(IHotspotNetwork net, IHotspotStore store
             }
             catch (Exception ex) { errors.Add(ex.Message); }
         }
+        // A crash between the native call and confirmation leaves ambiguous ownership.
+        // Never delete such an entry, even if a route with the same key exists now.
+        string note = "";
+        if (plan.PendingRoute is { } pending)
+        {
+            try
+            {
+                if (net.HasRoute(pending))
+                    note = $"无法确认路由 {pending.Network}/16 的归属，已保留，请检查路由表。";
+                plan = plan with { PendingRoute = null };
+            }
+            catch (Exception ex) { errors.Add(ex.Message); }
+        }
         store.Save(errors.Count == 0 ? null : plan);
         if (errors.Count > 0)
-            throw new InvalidOperationException("部分设置还原失败，已保留记录。" + string.Join(" ", errors.Distinct()));
-        return true;
+            throw new InvalidOperationException("部分设置还原失败，已保留记录。" + string.Join(" ", errors.Distinct()) + note);
+        _restoredTargetId = plan.TargetId ?? "";
+        if (note.Length != 0) throw new InvalidOperationException(note);
+    }
+
+    // Call at the end of an operation, not during a transient restore before a reapply.
+    public HotspotWarning? CheckAfterStop(string selectedId, bool explicitStop = false)
+    {
+        if (Active != null || (_restoredTargetId == null && !explicitStop)) return null;
+        string id = string.IsNullOrWhiteSpace(_restoredTargetId) ? selectedId : _restoredTargetId;
+        var warning = HotspotWarning.Check(net, id);
+        _restoredTargetId = warning == null ? null : id;
+        return warning;
     }
 }

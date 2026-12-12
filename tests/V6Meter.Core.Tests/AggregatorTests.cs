@@ -58,24 +58,64 @@ public class AggregatorTests
         HotspotLink target = new("phone", 11, "WLAN", "192.168.43.1", true, new HashSet<IPAddress> { IPAddress.Parse(phone) });
 
         // The UI has already stopped the split by the time ETW delivers these buckets.
-        agg.Hotspot.Change(10, target);
-        agg.Hotspot.Change(12, null);
-        agg.AddSecond([Flow(100, NetDirection.Recv, campus, remote, 1000)], both, Resolver, 9);
-        var second = agg.AddSecond([
-            Flow(100, NetDirection.Recv, phone, remote, 10000),
-            Flow(100, NetDirection.Send, phone, remote, 500),
-            Flow(200, NetDirection.Recv, campus, remote, 200)
-        ], both, Resolver, 10);
+        var acc = new FlowAccumulator();
+        acc.SetHotspot(target, false, 10 * Stopwatch.Frequency);
+        acc.SetHotspot(null, false, 12 * Stopwatch.Frequency);
+        void Add(long second, KeyValuePair<FlowKey, long> flow) => acc.Add(second, flow.Key, flow.Value);
+        Add(9, Flow(100, NetDirection.Recv, campus, remote, 1000));
+        Add(10, Flow(100, NetDirection.Recv, phone, remote, 10000));
+        Add(10, Flow(100, NetDirection.Send, phone, remote, 500));
+        Add(10, Flow(200, NetDirection.Recv, campus, remote, 200));
+        agg.AddSecond(acc.Take(9), both, Resolver, 9);
+        var second = agg.AddSecond(acc.Take(10), both, Resolver, 10);
         Assert.Equal(200, BillingRules.BilledDown(second.Traffic, cfg));
         Assert.Equal(1200, BillingRules.BilledBytes(agg.Total, cfg));
         Assert.Equal(11200, agg.Total.V4(NetDirection.Recv));
         Assert.Equal(10000, agg.Total[TrafficCategory.V4Hotspot, NetDirection.Recv]);
         Assert.Equal(1000, BillingRules.BilledBytes(agg.Processes.Single(p => p.Identity.DisplayName == "curl").Total, cfg));
         // The unplugged phone address is no longer in the live map.
-        agg.AddSecond([Flow(100, NetDirection.Recv, phone, remote, 800)], Map, Resolver, 11);
+        Add(11, Flow(100, NetDirection.Recv, phone, remote, 800));
+        agg.AddSecond(acc.Take(11), Map, Resolver, 11);
         Assert.Equal(1200, BillingRules.BilledBytes(agg.Total, cfg));
-        agg.AddSecond([Flow(100, NetDirection.Recv, phone, remote, 100)], both, Resolver, 12);
+        Add(12, Flow(100, NetDirection.Recv, phone, remote, 100));
+        agg.AddSecond(acc.Take(12), both, Resolver, 12);
         Assert.Equal(1300, BillingRules.BilledBytes(agg.Total, cfg));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SameFlowAcrossSubsecondSwitchesKeepsItsOriginalBillingEvenWhenLate(bool late)
+    {
+        var acc = new FlowAccumulator();
+        var agg = NewAggregator();
+        const string ip = "192.168.43.10";
+        var addr = IPAddress.Parse(ip);
+        var map = new InterfaceMap([(new InterfaceInfo(11, "USB", "USB", InterfaceKind.Physical), [addr])]);
+        var target = new HotspotLink("phone", 11, "USB", "192.168.43.1", true, new HashSet<IPAddress> { addr });
+        var e = new KernelNetEvent
+        {
+            EventId = 11, HeaderPid = 4, Pid = 100, Size = 10000, IsV6 = false, Proto = NetProto.Tcp,
+            Direction = NetDirection.Recv, SaddrRaw = Raw(ip), DaddrRaw = Raw("1.1.1.1"), Sport = 1000, Dport = 443
+        };
+        long start = 10 * Stopwatch.Frequency;
+        acc.SetHotspot(target, false, start + 10);
+        if (!late) acc.Add(e with { TimestampQpc = start + 15 });
+        acc.SetHotspot(null, false, start + 20);
+        acc.SetHotspot(target, false, start + 30);
+        acc.SetHotspot(null, false, start + 40);
+        if (late)
+        {
+            Assert.Empty(acc.Take(10));
+            acc.Add(e with { TimestampQpc = start + 15 });
+        }
+        acc.Add(e with { TimestampQpc = start + 30, Size = 500 });
+        acc.Add(e with { TimestampQpc = start + 20, Size = 100 });
+        acc.Add(e with { TimestampQpc = start + 5, Size = 50 });
+        var result = agg.AddSecond(acc.Take(11), map, Resolver, 11);
+        Assert.Equal(10500, result.Traffic[TrafficCategory.V4Hotspot, NetDirection.Recv]);
+        Assert.Equal(150, BillingRules.BilledDown(result.Traffic, new Config.AppConfig()));
+        Assert.Equal(10650, result.EtwByInterface[11].In);
     }
 
     [Fact]
