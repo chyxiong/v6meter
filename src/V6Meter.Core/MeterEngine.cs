@@ -87,6 +87,9 @@ public sealed class MeterEngine : IMeterEngine
     /// <summary>Applies new classification options (config reload); takes effect from the next second.</summary>
     public void UpdateOptions(ClassifierOptions options) => _aggregator.Options = options;
 
+    internal void SetHotspot(Hotspot.HotspotLink? target) =>
+        _aggregator.Hotspot.Change(FlowAccumulator.CurrentSecond, target);
+
     /// <summary>Call after resume from sleep: rebuilds the interface map on the next tick.</summary>
     public void NotifyResumed() => _addressesChanged = true;
 

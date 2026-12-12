@@ -10,7 +10,7 @@ public sealed record ClassifierOptions(IReadOnlyList<IPNetwork> ExemptV4, IReadO
 /// <summary>Applies the classification rules from CLAUDE.md, in order.</summary>
 public static class Classifier
 {
-    public static TrafficClass Classify(NetEvent e, InterfaceKind localKind, ClassifierOptions options)
+    public static TrafficClass Classify(NetEvent e, InterfaceKind localKind, ClassifierOptions options, bool viaHotspot = false)
     {
         // 0. IPv4-mapped remotes come from dual-stack sockets and travel over IPv4.
         var remote = IpRanges.Normalize(e.RemoteAddr);
@@ -22,7 +22,7 @@ public static class Classifier
 
         // 2. IPv6 carried inside IPv4.
         if (localKind == InterfaceKind.Tunnel4in6 || IpRanges.Teredo.Contains(remote) || IpRanges.SixToFour.Contains(remote))
-            return new(TrafficCategory.V4Billed, Tunneled: true);
+            return viaHotspot ? new(TrafficCategory.V4Hotspot) : new(TrafficCategory.V4Billed, Tunneled: true);
 
         // 3. Other virtual adapters, or Clash-style fake-ip range.
         if (localKind == InterfaceKind.Virtual || IpRanges.FakeIp.Contains(remote))
@@ -30,13 +30,15 @@ public static class Classifier
 
         // 4. NAT64.
         if (!isV4 && IpRanges.InAny(remote, options.Nat64Prefixes))
-            return new(TrafficCategory.V6Nat64);
+            return new(viaHotspot ? TrafficCategory.V6Nat64Hotspot : TrafficCategory.V6Nat64);
 
         // 5. Link-local / multicast / ULA / broadcast.
         if (IpRanges.IsLocalScope(remote))
             return new(TrafficCategory.Local);
 
         // 6. Campus / private IPv4.
+        if (isV4 && viaHotspot)
+            return new(TrafficCategory.V4Hotspot);
         if (isV4 && IpRanges.InAny(remote, options.ExemptV4))
             return new(TrafficCategory.V4Free);
 

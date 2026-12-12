@@ -10,6 +10,19 @@ public class ClassifierTests
 {
     private static readonly ClassifierOptions Defaults = new Config.AppConfig().ToClassifierOptions(out _);
 
+    [Theory]
+    [InlineData("101.6.15.130", TrafficCategory.V4Hotspot)]
+    [InlineData("::ffff:101.6.15.130", TrafficCategory.V4Hotspot)]
+    [InlineData("64:ff9b::6506:f82", TrafficCategory.V6Nat64Hotspot)]
+    [InlineData("127.0.0.1", TrafficCategory.Loopback)]
+    [InlineData("198.18.0.1", TrafficCategory.Virtual)]
+    public void HotspotDoesNotOverrideLocalOrVirtualTraffic(string destination, TrafficCategory expected)
+    {
+        var remote = IPAddress.Parse(destination);
+        var e = new NetEvent(1234, NetDirection.Recv, remote.AddressFamily, IPAddress.Parse("192.168.43.10"), remote, 1000);
+        Assert.Equal(expected, Classifier.Classify(e, InterfaceKind.Physical, Defaults, viaHotspot: true).Category);
+    }
+
     private static TrafficClass Classify(string local, string remote, InterfaceKind kind = InterfaceKind.Physical, ClassifierOptions? options = null)
     {
         var l = IPAddress.Parse(local);

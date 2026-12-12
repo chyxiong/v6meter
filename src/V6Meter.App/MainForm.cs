@@ -13,7 +13,7 @@ namespace V6Meter.App;
 /// <param name="RunBytes">Admin: billed IPv4 since start. User mode: estimated IPv4 download since start.</param>
 /// <param name="Campus">The last campus query this run, if any (its flow is already the actual, ×2, figure).</param>
 /// <param name="LoginNote">A campus auto-login problem worth showing on the card, if any.</param>
-internal sealed record UsageView(long RunBytes, DateTime Since, bool UserMode, CampusStatus? Campus, DateTime CampusAt, long QuotaBytes, string? LoginNote = null, bool HotspotFree = false);
+internal sealed record UsageView(long RunBytes, DateTime Since, bool UserMode, CampusStatus? Campus, DateTime CampusAt, long QuotaBytes, string? LoginNote = null, bool HotspotActive = false);
 
 /// <summary>
 /// Main window. Everything except the process table is custom-painted (no per-value child controls),
@@ -53,7 +53,7 @@ internal sealed class MainForm : Form
     {
         _mode = mode;
         bool user = mode == MeterMode.User;
-        _v4 = new RateCard { Title = "IPv4", Badge = user ? "计费 · 估算" : "计费", Accent = p => p.V4 };
+        _v4 = new RateCard { Title = "IPv4", Badge = user ? "下行 · 估算" : "全部网卡", Accent = p => p.V4 };
         _v6 = new RateCard { Title = "IPv6", Badge = user ? "免费 · 估算" : "免费", Accent = p => p.V6 };
         Text = "v6meter";
         Font = new Font(Theme.UiFamily, 9f);
@@ -162,6 +162,7 @@ internal sealed class MainForm : Form
         _table.Columns.Add(ProcessGrid.V6RateColumn, typeof(long));
         _table.Columns.Add(ProcessGrid.ShareColumn, typeof(double));
         _table.Columns.Add("v4total", typeof(long));
+        _table.Columns.Add("hotspot", typeof(long));
         _table.Columns.Add("v6total", typeof(long));
         _table.Columns.Add("total", typeof(long));
         _table.PrimaryKey = [_table.Columns["key"]!];
@@ -177,6 +178,12 @@ internal sealed class MainForm : Form
         _grid.EmptyText = $"还没有软件的下载量超过 {ByteFormat.Size(ProcessRanking.MinTotalBytes)}，超过后会显示在这里";
         _binding.DataSource = _table.DefaultView;
         _grid.DataSource = _binding;
+        _grid.CellToolTipTextNeeded += (_, e) =>
+        {
+            if (e.RowIndex >= 0 && e.ColumnIndex >= 0 && _grid.Columns[e.ColumnIndex].DataPropertyName == "v4total"
+                && _grid.Rows[e.RowIndex].DataBoundItem is DataRowView view && view["hotspot"] is long bytes && bytes > 0)
+                e.ToolTipText = $"其中热点下载 {ByteFormat.Size(bytes)}，未计入校园网用量";
+        };
         _grid.DataBindingComplete += (s, e) => { if (!_grid.Focused) _grid.ClearSelection(); };
     }
 
@@ -214,6 +221,8 @@ internal sealed class MainForm : Form
         // blinking with every second that happens to carry a few packets.
         _proxySeen |= snap.Total[TrafficCategory.Virtual, NetDirection.Recv] + snap.Total[TrafficCategory.Virtual, NetDirection.Send] >= ProcessRanking.MinTotalBytes;
         var hints = new List<string>();
+        if (usage.HotspotActive)
+            hints.Add("热点分流中，计费用量已排除热点流量");
         if (_proxySeen)
             hints.Add(ProxyHint);
         if (snap.Interfaces.HasHyperVExternal)
@@ -229,7 +238,7 @@ internal sealed class MainForm : Form
             _footer.SetSegments([
                 ($"其他（协议头、WSL/虚拟机等）↓ {ByteFormat.Rate(snap.Reconcile.UnattributedIn)}  ↑ {ByteFormat.Rate(snap.Reconcile.UnattributedOut)}", false),
                 ($"虚拟网卡/代理 ↓ {ByteFormat.Rate(sec[TrafficCategory.Virtual, NetDirection.Recv])}", false),
-                ($"NAT64 ↓ {ByteFormat.Rate(sec[TrafficCategory.V6Nat64, NetDirection.Recv])}", false),
+                ($"NAT64 ↓ {ByteFormat.Rate(sec[TrafficCategory.V6Nat64, NetDirection.Recv] + sec[TrafficCategory.V6Nat64Hotspot, NetDirection.Recv])}", false),
                 snap.CollectorDown
                     ? ("ETW 监控会话已停止，正在重新建立", true)
                     : ($"ETW 丢事件 {snap.EventsLost}", snap.EventsLost > 0),
@@ -276,6 +285,7 @@ internal sealed class MainForm : Form
             changed |= SetIfChanged(row, ProcessGrid.V6RateColumn, p.LastSecond.V6(NetDirection.Recv));
             changed |= SetIfChanged(row, ProcessGrid.ShareColumn, v4Total + v6Total == 0 ? -1.0 : 100.0 * v6Total / (v4Total + v6Total));
             changed |= SetIfChanged(row, "v4total", v4Total);
+            changed |= SetIfChanged(row, "hotspot", p.Total[TrafficCategory.V4Hotspot, NetDirection.Recv]);
             changed |= SetIfChanged(row, "v6total", v6Total);
             changed |= SetIfChanged(row, "total", v4Total + v6Total);
         }

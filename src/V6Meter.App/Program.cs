@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using V6Meter.Core.Hotspot;
 
 namespace V6Meter.App;
 
@@ -14,13 +15,10 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        // Hidden smoke-test entry: v6meter.exe --hotspot-split status|start|stop
         int hs = Array.IndexOf(args, "--hotspot-split");
-        if (hs >= 0)
-        {
-            string action = hs + 1 < args.Length ? args[hs + 1] : "status";
-            return HotspotSplitService.RunCli(action);
-        }
+        string? action = hs < 0 ? null : hs + 1 < args.Length ? args[hs + 1].ToLowerInvariant() : "status";
+        if (action != null && !HotspotCommands.IsWriter(action))
+            return RunHotspot(action);
 
         if (args.Contains("--autostart"))
             return Autostart.RunHelper(args);
@@ -32,12 +30,9 @@ internal static class Program
             catch (ArgumentException) { } // already gone
         }
 
-        // Test hook: V6METER_INSTANCE_SUFFIX lets a second copy run for UI smoke tests.
-        string mutexName = @"Global\v6meter-single-instance";
-        string? instanceSuffix = Environment.GetEnvironmentVariable("V6METER_INSTANCE_SUFFIX");
-        if (!string.IsNullOrEmpty(instanceSuffix))
-            mutexName += "-" + instanceSuffix;
-        using var mutex = new Mutex(initiallyOwned: true, mutexName, out bool createdNew);
+        using var mutex = new Mutex(initiallyOwned: true, @"Global\v6meter-single-instance", out bool createdNew);
+        if (action != null)
+            return createdNew ? RunHotspot(action) : WriteResult("托盘程序正在运行，请在托盘菜单中操作分流。", 2);
         if (!createdNew)
         {
             MessageBox.Show("v6meter 已经在运行了，请在任务栏通知区域找到它的图标。", "v6meter", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -55,5 +50,25 @@ internal static class Program
         Application.Run(app);
         GC.KeepAlive(mutex);
         return 0;
+    }
+
+    private static int RunHotspot(string action)
+    {
+        try
+        {
+            var message = HotspotCommands.RunAsync(action, AppSettings.HotspotAdapterId,
+                new WindowsHotspotNetwork(), new HotspotStore()).GetAwaiter().GetResult();
+            return WriteResult(message, 0);
+        }
+        catch (Exception ex) { return WriteResult(ex.Message, 2); }
+    }
+
+    private static int WriteResult(string message, int code)
+    {
+        // WinExe may have no attached console.
+        Console.WriteLine(message);
+        try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "v6meter-hotspot-split.log"), message); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return code;
     }
 }

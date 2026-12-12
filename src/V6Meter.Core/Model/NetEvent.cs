@@ -22,6 +22,8 @@ public enum TrafficCategory
     V6Nat64,
     Virtual,
     Local,
+    V4Hotspot,
+    V6Nat64Hotspot,
 }
 
 public readonly record struct TrafficClass(TrafficCategory Category, bool Tunneled = false);

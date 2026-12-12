@@ -71,9 +71,9 @@ public static partial class CampusPortal
     /// Throws <see cref="InvalidDataException"/> if a gateway answered but none had usage (not logged in), and
     /// the network error if none answered.
     /// </summary>
-    public static async Task<CampusStatus> QueryAsync(CancellationToken ct = default)
+    public static async Task<CampusStatus> QueryAsync(CancellationToken ct = default, Func<int?>? interfaceIndex = null)
     {
-        using var http = CampusHttp.Create(TimeSpan.FromSeconds(5));
+        using var http = CampusHttp.Create(TimeSpan.FromSeconds(5), interfaceIndex);
         var attempts = Gateways.Select(async g =>
         {
             try { return (Status: Parse(await http.GetByteArrayAsync(StatusUrl(g), ct).ConfigureAwait(false)), Error: (Exception?)null); }

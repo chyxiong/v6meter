@@ -35,6 +35,19 @@ public class BillingRulesTests
     [Fact]
     public void UploadCountsWhenConfigured() =>
         Assert.Equal(1155, BillingRules.BilledBytes(Counters(), new AppConfig { BillingCountsUpload = true }));
+
+    [Fact]
+    public void HotspotNat64AndIpv4NeverIncreaseTheCampusTotalOrAlertRate()
+    {
+        var t = Counters();
+        t.Add(TrafficCategory.V4Hotspot, NetDirection.Recv, 10_000);
+        t.Add(TrafficCategory.V6Nat64Hotspot, NetDirection.Recv, 30_000);
+        t.Add(TrafficCategory.V4Hotspot, NetDirection.Send, 50_000);
+        var config = new AppConfig { BillingCountsUpload = true };
+        Assert.Equal(18_777, t.V4(NetDirection.Recv));
+        Assert.Equal(1050, BillingRules.BilledDown(t, config));
+        Assert.Equal(1155, BillingRules.BilledBytes(t, config));
+    }
 }
 
 public class RateAlerterTests

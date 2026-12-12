@@ -20,7 +20,7 @@ internal static class AppSettings
         set => Set(nameof(CampusAutoLogin), value ? 1 : 0);
     }
 
-    /// <summary>热点分流：检测到手机热点时自动把 IPv4 切到热点（需要管理员模式）。</summary>
+    /// <summary>在所选网卡连接且确认校园网后自动分流。</summary>
     public static bool HotspotSplitEnabled
     {
         get => Get(nameof(HotspotSplitEnabled), 0) != 0;

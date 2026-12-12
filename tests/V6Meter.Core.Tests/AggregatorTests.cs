@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Runtime.InteropServices;
 using V6Meter.Core.Aggregation;
+using V6Meter.Core.Billing;
+using V6Meter.Core.Hotspot;
 using V6Meter.Core.Etw;
 using V6Meter.Core.Interfaces;
 using V6Meter.Core.Model;
@@ -44,6 +46,37 @@ public class AggregatorTests
         new(new FlowKey(pid, dir, s.Contains(':'), Raw(s), Raw(d)), bytes);
 
     private static Aggregator NewAggregator() => new(new Config.AppConfig().ToClassifierOptions(out _));
+
+    [Fact]
+    public void DelayedFlowsUseTheirOwnHotspotWindowAndKeepCampusAlertsAndTotals()
+    {
+        var cfg = new Config.AppConfig { BillingCountsUpload = true };
+        var agg = NewAggregator();
+        const string phone = "192.168.43.10", campus = "192.168.100.111", remote = "101.6.15.130";
+        var wlan = new InterfaceInfo(11, "WLAN", "Intel", InterfaceKind.Physical);
+        var both = new InterfaceMap([(Eth, [IPAddress.Parse(campus)]), (wlan, [IPAddress.Parse(phone)])]);
+        HotspotLink target = new("phone", 11, "WLAN", "192.168.43.1", true, new HashSet<IPAddress> { IPAddress.Parse(phone) });
+
+        // The UI has already stopped the split by the time ETW delivers these buckets.
+        agg.Hotspot.Change(10, target);
+        agg.Hotspot.Change(12, null);
+        agg.AddSecond([Flow(100, NetDirection.Recv, campus, remote, 1000)], both, Resolver, 9);
+        var second = agg.AddSecond([
+            Flow(100, NetDirection.Recv, phone, remote, 10000),
+            Flow(100, NetDirection.Send, phone, remote, 500),
+            Flow(200, NetDirection.Recv, campus, remote, 200)
+        ], both, Resolver, 10);
+        Assert.Equal(200, BillingRules.BilledDown(second.Traffic, cfg));
+        Assert.Equal(1200, BillingRules.BilledBytes(agg.Total, cfg));
+        Assert.Equal(11200, agg.Total.V4(NetDirection.Recv));
+        Assert.Equal(10000, agg.Total[TrafficCategory.V4Hotspot, NetDirection.Recv]);
+        Assert.Equal(1000, BillingRules.BilledBytes(agg.Processes.Single(p => p.Identity.DisplayName == "curl").Total, cfg));
+        // The unplugged phone address is no longer in the live map.
+        agg.AddSecond([Flow(100, NetDirection.Recv, phone, remote, 800)], Map, Resolver, 11);
+        Assert.Equal(1200, BillingRules.BilledBytes(agg.Total, cfg));
+        agg.AddSecond([Flow(100, NetDirection.Recv, phone, remote, 100)], both, Resolver, 12);
+        Assert.Equal(1300, BillingRules.BilledBytes(agg.Total, cfg));
+    }
 
     [Fact]
     public void ClassifiesAndSumsPerProcessByExePath()

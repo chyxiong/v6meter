@@ -150,10 +150,10 @@ public interface ICampusNetwork
     Task<LoginReply> LoginAsync(string gateway, CampusAccount account, CancellationToken ct);
 }
 
-public sealed class CampusNetwork : ICampusNetwork, IDisposable
+public sealed class CampusNetwork(Func<int?>? interfaceIndex = null) : ICampusNetwork, IDisposable
 {
-    private readonly HttpClient _http = CampusHttp.Create(TimeSpan.FromSeconds(5));
-    private readonly HttpClient _quick = CampusHttp.Create(TimeSpan.FromSeconds(3));
+    private readonly HttpClient _http = CampusHttp.Create(TimeSpan.FromSeconds(5), interfaceIndex);
+    private readonly HttpClient _quick = CampusHttp.Create(TimeSpan.FromSeconds(3), interfaceIndex);
 
     static CampusNetwork() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance); // GBK login pages
 

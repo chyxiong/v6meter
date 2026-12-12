@@ -29,8 +29,9 @@ public sealed class TrafficCounters
         for (int i = 0; i < 2; i++) _tunneled[i] += other._tunneled[i];
     }
 
-    /// <summary>"v4" in the main numbers: billed + free (tunneled IPv6 is inside billed).</summary>
-    public long V4(NetDirection d) => this[TrafficCategory.V4Billed, d] + this[TrafficCategory.V4Free, d];
+    /// <summary>All visible IPv4, including the hotspot. BillingRules uses only billed categories.</summary>
+    public long V4(NetDirection d) =>
+        this[TrafficCategory.V4Billed, d] + this[TrafficCategory.V4Free, d] + this[TrafficCategory.V4Hotspot, d];
 
     /// <summary>"v6" in the main numbers: native IPv6 only; NAT64 is shown separately.</summary>
     public long V6(NetDirection d) => this[TrafficCategory.V6, d];
