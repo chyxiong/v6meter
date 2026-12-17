@@ -126,8 +126,12 @@ internal sealed class RateCard : Card
         TextRenderer.DrawText(g, Title, _title, new Rectangle(c.X + dot + S(8), c.Y, titleSize.Width, titleH), p.Text, Draw.Left);
         var tagSize = TextRenderer.MeasureText(g, Badge, _tag, Size.Empty, TextFormatFlags.NoPadding);
         var tagRect = new Rectangle(c.X + dot + S(8) + titleSize.Width + S(8), c.Y + (titleH - tagSize.Height - S(4)) / 2, tagSize.Width + S(12), tagSize.Height + S(4));
-        Draw.FillRounded(g, Color.FromArgb(p.IsDark ? 60 : 30, accent), tagRect, tagRect.Height / 2f);
-        TextRenderer.DrawText(g, Badge, _tag, tagRect, accent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        string upText = "↑ " + V6Meter.Core.Formatting.ByteFormat.Rate(_up);
+        if (tagRect.Right + S(6) + TextRenderer.MeasureText(g, upText, _small, Size.Empty, TextFormatFlags.NoPadding).Width <= c.Right)
+        {
+            Draw.FillRounded(g, Color.FromArgb(p.IsDark ? 60 : 30, accent), tagRect, tagRect.Height / 2f);
+            TextRenderer.DrawText(g, Badge, _tag, tagRect, accent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
 
         // Big download rate with arrow and unit.
         var (num, unit) = Draw.Split(V6Meter.Core.Formatting.ByteFormat.Rate(_down));
@@ -141,7 +145,6 @@ internal sealed class RateCard : Card
         TextRenderer.DrawText(g, unit, _unit, new Point(c.X + arrowSize.Width + numSize.Width + S(4), baseline - arrowSize.Height - S(4)), p.TextSecondary, TextFormatFlags.NoPadding);
 
         // Upload, right-aligned on the title row.
-        string upText = "↑ " + V6Meter.Core.Formatting.ByteFormat.Rate(_up);
         TextRenderer.DrawText(g, upText, _small, new Rectangle(c.X, c.Y, c.Width, titleH), p.TextSecondary, Draw.Right);
 
         // Sparkline across the bottom.
@@ -195,18 +198,19 @@ internal sealed class InfoCard : Card
     {
         base.OnLayout(e);
         Button.Size = Button.GetPreferredSize(Size.Empty);
-        Button.Location = new Point(Padding.Left, Padding.Top + _title.Height + S(12) + _body.Height * 4 + S(16));
+        int y = Padding.Top + _title.Height + S(12) + _body.Height * 2 + S(16);
+        Button.Location = new Point(Padding.Left, Math.Min(y, Height - Button.Height - S(10)));
     }
 
     protected override void PaintContent(Graphics g, Palette p, Rectangle c)
     {
         TextRenderer.DrawText(g, "普通模式", _title, new Point(c.X, c.Y), p.Text, TextFormatFlags.NoPadding);
         const string body =
-            "当前没有管理员权限，无法使用 ETW 采集每个连接的流量。\n" +
-            "上方的 v4/v6 速率是按 IPv4/IPv6 数据包比例拆分网卡总流量得到的估算值。\n" +
-            "以管理员身份运行后，可以准确区分收费和免费流量，并看到每个软件走的是哪条线。";
-        TextRenderer.DrawText(g, body, _body, new Rectangle(c.X, c.Y + _title.Height + S(12), c.Width, _body.Height * 4), p.TextSecondary,
-            TextFormatFlags.NoPadding | TextFormatFlags.WordBreak);
+            "IPv4 和 IPv6 速率按数据包比例估算，包含所有物理网卡。\n" +
+            "以管理员身份运行后，可查看各应用的下载量，并在分流时单独统计热点流量。";
+        int y = c.Y + _title.Height + S(12);
+        TextRenderer.DrawText(g, body, _body, new Rectangle(c.X, y, c.Width, Math.Max(0, Button.Top - y - S(4))), p.TextSecondary,
+            TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
     }
 
     protected override void Dispose(bool disposing)

@@ -10,11 +10,15 @@ using V6Meter.Core.Model;
 namespace V6Meter.App;
 
 /// <summary>What the usage card shows.</summary>
-/// <param name="RunBytes">Admin: billed IPv4 since start. User mode: estimated IPv4 download since start.</param>
+/// <param name="RuleBytes">All networks combined, filtered by the local billing rules.</param>
 /// <param name="Campus">The last campus query this run, if any (its flow is already the actual, ×2, figure).</param>
 /// <param name="LoginNote">A campus auto-login problem worth showing on the card, if any.</param>
-internal sealed record UsageView(long RunBytes, DateTime Since, bool UserMode, CampusStatus? Campus, DateTime CampusAt,
-    long QuotaBytes, string? LoginNote = null, bool HotspotActive = false, string? HotspotWarning = null);
+internal sealed record UsageView(long RuleBytes, long DownloadBytes, DateTime Since, bool UserMode, CampusStatus? Campus, DateTime CampusAt,
+    long QuotaBytes, NetworkView Network, string? LoginNote = null, string? HotspotWarning = null)
+{
+    public bool ShowEstimate => !UserMode && Network.Campus && (!Network.Multiple || Network.SplitActive);
+    public long RunBytes => ShowEstimate ? RuleBytes : DownloadBytes;
+}
 
 /// <summary>
 /// Main window. Everything except the process table is custom-painted (no per-value child controls),
@@ -30,6 +34,7 @@ internal sealed class MainForm : Form
     private readonly RateCard _v6;
     private readonly InfoCard _userModeInfo = new();
     private readonly UsageCard _usage = new();
+    private readonly NetworkBar _network = new() { Dock = DockStyle.Fill };
     private readonly Banner _banner = new() { Dock = DockStyle.Fill };
     private readonly Card _tableCard = new();
     private readonly ProcessGrid _grid = new() { Dock = DockStyle.Fill };
@@ -54,8 +59,8 @@ internal sealed class MainForm : Form
     {
         _mode = mode;
         bool user = mode == MeterMode.User;
-        _v4 = new RateCard { Title = "IPv4", Badge = user ? "下行 · 估算" : "全部网卡", Accent = p => p.V4 };
-        _v6 = new RateCard { Title = "IPv6", Badge = user ? "免费 · 估算" : "免费", Accent = p => p.V6 };
+        _v4 = new RateCard { Title = "IPv4", Badge = user ? "估算" : "全部网卡", Accent = p => p.V4 };
+        _v6 = new RateCard { Title = "IPv6", Badge = user ? "估算" : "原生", Accent = p => p.V6 };
         Text = "v6meter";
         Font = new Font(Theme.UiFamily, 9f);
         // Code-built forms do not auto-scale; size in logical pixels and convert for the monitor DPI.
@@ -93,6 +98,9 @@ internal sealed class MainForm : Form
         _tableCard.Controls.Add(_grid);
 
         _root.Padding = new Padding(S(16), S(14), S(16), S(6));
+        _network.Margin = new Padding(0, 0, 0, gap);
+        _network.Padding = new Padding(S(16), 0, S(12), 0);
+        _root.RowStyles.Add(new RowStyle(SizeType.Absolute, S(54)));
         _root.RowStyles.Add(new RowStyle(SizeType.Absolute, S(168)));
         _root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -101,8 +109,9 @@ internal sealed class MainForm : Form
         _cards.Margin = Padding.Empty;
         _tableCard.Margin = new Padding(0, gap, 0, 0);
         _footer.Margin = new Padding(0, S(4), 0, 0);
-        _root.Controls.Add(_cards, 0, 0);
-        _root.Controls.Add(_banner, 0, 1);
+        _root.Controls.Add(_network, 0, 0);
+        _root.Controls.Add(_cards, 0, 1);
+        _root.Controls.Add(_banner, 0, 2);
         if (user)
         {
             // No ETW without admin rights: explain instead of showing an empty process table.
@@ -110,10 +119,10 @@ internal sealed class MainForm : Form
             _userModeInfo.Margin = new Padding(0, gap, 0, 0);
             _userModeInfo.Padding = new Padding(S(24));
             _userModeInfo.Button.Click += (s, e) => RunAsAdminClicked?.Invoke(this, e);
-            _root.Controls.Add(_userModeInfo, 0, 2);
+            _root.Controls.Add(_userModeInfo, 0, 3);
         }
         else
-            _root.Controls.Add(_tableCard, 0, 2);
+            _root.Controls.Add(_tableCard, 0, 3);
         _autostart.Toggled += (s, on) => AutostartToggled?.Invoke(this, on);
         _autostart.Size = _autostart.GetPreferredSize(Size.Empty);
         _autostart.Margin = new Padding(0, S(4), 0, 0); // same top offset as the footer text
@@ -121,7 +130,7 @@ internal sealed class MainForm : Form
         _bottom.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _bottom.Controls.Add(_footer, 0, 0);
         _bottom.Controls.Add(_autostart, 1, 0);
-        _root.Controls.Add(_bottom, 0, 3);
+        _root.Controls.Add(_bottom, 0, 4);
         Controls.Add(_root);
 
         ApplyTheme();
@@ -169,13 +178,13 @@ internal sealed class MainForm : Form
         _table.PrimaryKey = [_table.Columns["key"]!];
         _table.DefaultView.Sort = "v4rate DESC, v6rate DESC, total DESC";
 
-        AddColumn("name", "进程", 26, DataGridViewContentAlignment.MiddleLeft);
-        AddColumn(ProcessGrid.V4RateColumn, "v4 ↓/s", 12);
-        AddColumn(ProcessGrid.V6RateColumn, "v6 ↓/s", 12);
-        AddColumn(ProcessGrid.ShareColumn, "v6 占比", 12);
-        AddColumn("v4total", "本次累计 v4", 12);
-        AddColumn("v6total", "本次累计 v6", 12);
-        AddColumn("total", "总流量", 12);
+        AddColumn("name", "进程", 23, DataGridViewContentAlignment.MiddleLeft);
+        AddColumn(ProcessGrid.V4RateColumn, "v4 ↓/s", 14);
+        AddColumn(ProcessGrid.V6RateColumn, "v6 ↓/s", 14);
+        AddColumn(ProcessGrid.ShareColumn, "v6 占比", 10);
+        AddColumn("v4total", "累计 v4", 13);
+        AddColumn("v6total", "累计 v6", 13);
+        AddColumn("total", "总下载", 13);
         _grid.EmptyText = $"还没有软件的下载量超过 {ByteFormat.Size(ProcessRanking.MinTotalBytes)}，超过后会显示在这里";
         _binding.DataSource = _table.DefaultView;
         _grid.DataSource = _binding;
@@ -183,7 +192,7 @@ internal sealed class MainForm : Form
         {
             if (e.RowIndex >= 0 && e.ColumnIndex >= 0 && _grid.Columns[e.ColumnIndex].DataPropertyName == "v4total"
                 && _grid.Rows[e.RowIndex].DataBoundItem is DataRowView view && view["hotspot"] is long bytes && bytes > 0)
-                e.ToolTipText = $"其中热点下载 {ByteFormat.Size(bytes)}，未计入校园网用量";
+                e.ToolTipText = $"其中已识别热点下载 {ByteFormat.Size(bytes)}，已从本地计费估算中排除";
         };
         _grid.DataBindingComplete += (s, e) => { if (!_grid.Focused) _grid.ClearSelection(); };
     }
@@ -206,6 +215,7 @@ internal sealed class MainForm : Form
     public void SetAutostart(bool on) => _autostart.On = on;
 
     public void SetLoginBusy(bool busy) => _usage.SetBusy(_usage.LoginButton, busy ? "登录中…" : null);
+    public void SetQueryBusy(bool busy) => _usage.SetBusy(_usage.QueryButton, busy ? "检测中…" : null);
 
     public void UpdateView(MeterSnapshot snap, UsageView usage)
     {
@@ -214,6 +224,7 @@ internal sealed class MainForm : Form
 
 
         var sec = snap.LastSecond;
+        _network.SetView(usage.Network);
         _v4.Push(sec.V4(NetDirection.Recv), sec.V4(NetDirection.Send));
         _v6.Push(sec.V6(NetDirection.Recv), sec.V6(NetDirection.Send));
         _usage.SetView(usage);
@@ -222,9 +233,7 @@ internal sealed class MainForm : Form
         // blinking with every second that happens to carry a few packets.
         _proxySeen |= snap.Total[TrafficCategory.Virtual, NetDirection.Recv] + snap.Total[TrafficCategory.Virtual, NetDirection.Send] >= ProcessRanking.MinTotalBytes;
         var hints = new List<string>();
-        if (usage.HotspotActive)
-            hints.Add("热点分流中，计费用量已排除热点流量");
-        else if (usage.HotspotWarning != null)
+        if (usage.HotspotWarning != null)
             hints.Add(usage.HotspotWarning);
         if (_proxySeen)
             hints.Add(ProxyHint);

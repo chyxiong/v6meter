@@ -15,7 +15,7 @@ public sealed record CampusStatus(int Minutes, long ReportedFlowBytes, decimal B
 
 /// <summary>
 /// Reads the campus self-service status page. Queried at startup (with a couple of retries), hourly, after a
-/// network change while there is no figure, and when the user clicks the button; always bypasses any
+/// network change, and when the user clicks the button; always bypasses any
 /// system/environment proxy since the page is only reachable on campus.
 /// </summary>
 public static partial class CampusPortal
@@ -69,22 +69,30 @@ public static partial class CampusPortal
     /// <summary>
     /// Asks every gateway (in parallel) and returns the usage from the one this computer is logged in on.
     /// Throws <see cref="InvalidDataException"/> if a gateway answered but none had usage (not logged in), and
-    /// the network error if none answered.
+    /// the network error if neither gateway returned a recognized campus page.
     /// </summary>
     public static async Task<CampusStatus> QueryAsync(CancellationToken ct = default, Func<int?>? interfaceIndex = null)
+        => await ReadAsync(ct, interfaceIndex).ConfigureAwait(false)
+            ?? throw new InvalidDataException("页面中没有找到流量信息，可能尚未登录校园网");
+
+    // A recognized login page (null) is different from a home router answering on the same private IP.
+    internal static CampusStatus? ReadPage(ReadOnlySpan<byte> body) => IsCampusPortalPage(body)
+        ? Parse(body) : throw new HttpRequestException("未识别到校园网认证页");
+
+    internal static async Task<CampusStatus?> ReadAsync(CancellationToken ct, Func<int?>? interfaceIndex)
     {
         using var http = CampusHttp.Create(TimeSpan.FromSeconds(5), interfaceIndex);
         var attempts = Gateways.Select(async g =>
         {
-            try { return (Status: Parse(await http.GetByteArrayAsync(StatusUrl(g), ct).ConfigureAwait(false)), Error: (Exception?)null); }
+            try { return (Status: ReadPage(await http.GetByteArrayAsync(StatusUrl(g), ct).ConfigureAwait(false)), Error: (Exception?)null); }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { return (null, ex); }
         }).ToList();
         var results = await Task.WhenAll(attempts).ConfigureAwait(false);
         if (results.FirstOrDefault(r => r.Status != null).Status is { } status)
             return status;
-        if (results.Any(r => r.Error == null))
-            throw new InvalidDataException("页面中没有找到流量信息，可能尚未登录校园网");
         ct.ThrowIfCancellationRequested();
+        if (results.Any(r => r.Error == null))
+            return null;
         throw results[0].Error!;
     }
 }

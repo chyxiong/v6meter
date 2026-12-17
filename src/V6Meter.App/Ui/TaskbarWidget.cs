@@ -11,8 +11,7 @@ namespace V6Meter.App.Ui;
 /// TrafficMonitor if it is there).
 /// Verified on Win11: a window parented into Shell_TrayWnd is composited underneath the XAML taskbar and
 /// is barely visible, so this is a top-level topmost, non-activating, per-pixel-alpha window placed over
-/// the taskbar instead. Clicking the taskbar raises it within the topmost band, so topmost is re-asserted
-/// on every foreground change and once per second.
+/// the taskbar instead. Follow the taskbar's z-order so windows covering it also cover the readout.
 /// </summary>
 internal sealed class TaskbarWidget : Form
 {
@@ -65,7 +64,7 @@ internal sealed class TaskbarWidget : Form
             Render();
     }
 
-    /// <summary>Places the widget left of the tray area and re-asserts topmost. Returns true if the bounds changed.</summary>
+    /// <summary>Places the widget left of the tray area. Returns true if the bounds changed.</summary>
     private bool Reposition()
     {
         if (IsDisposed || !IsHandleCreated)
@@ -98,11 +97,38 @@ internal sealed class TaskbarWidget : Form
         int w = MeasureWidth();
         var bounds = new Rectangle(anchor - w - LogicalToDeviceUnits(6), tr.T, w, h);
         bool changed = bounds != _lastBounds;
-        _lastBounds = bounds;
-        SetWindowPos(Handle, HWND_TOPMOST, bounds.X, bounds.Y, bounds.Width, bounds.Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (!PlaceAboveTaskbar(tray, bounds, changed))
+        {
+            HideWidget();
+            return false;
+        }
         if (!Visible)
             Visible = true;
+        _lastBounds = bounds;
         return changed;
+    }
+
+    // A higher-privilege window can be denied as an insertion point. Skip it only if
+    // it cannot cover the readout. Otherwise stay hidden and retry on the next tick.
+    private bool PlaceAboveTaskbar(IntPtr tray, Rectangle bounds, bool changed)
+    {
+        var above = GetWindow(tray, GW_HWNDPREV);
+        // Bound the walk in case Explorer or another application is reordering windows.
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            if (above == Handle && !changed) return true;
+            uint flags = above == Handle ? SWP_NOACTIVATE | SWP_NOZORDER : SWP_NOACTIVATE;
+            if (SetWindowPos(Handle, above == IntPtr.Zero ? HWND_TOPMOST : above,
+                bounds.X, bounds.Y, bounds.Width, bounds.Height, flags))
+                return true;
+            if (Marshal.GetLastWin32Error() != ERROR_ACCESS_DENIED || above == IntPtr.Zero || above == Handle)
+                return false;
+            if (IsWindowVisible(above) && (!GetWindowRect(above, out var r) ||
+                bounds.IntersectsWith(Rectangle.FromLTRB(r.L, r.T, r.R, r.B))))
+                return false;
+            above = GetWindow(above, GW_HWNDPREV);
+        }
+        return false;
     }
 
     private void HideWidget()
@@ -242,7 +268,9 @@ internal sealed class TaskbarWidget : Form
     }
 
     private const int WS_EX_LAYERED = 0x80000, WS_EX_TOOLWINDOW = 0x80, WS_EX_TOPMOST = 0x8, WS_EX_NOACTIVATE = 0x08000000;
-    private const uint SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040, ULW_ALPHA = 2;
+    private const uint SWP_NOACTIVATE = 0x0010, SWP_NOZORDER = 0x0004, ULW_ALPHA = 2;
+    private const uint GW_HWNDPREV = 3;
+    private const int ERROR_ACCESS_DENIED = 5;
     private const uint EVENT_SYSTEM_FOREGROUND = 0x0003, WINEVENT_OUTOFCONTEXT = 0;
     private const int QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4;
     private static readonly IntPtr HWND_TOPMOST = new(-1);
@@ -257,7 +285,8 @@ internal sealed class TaskbarWidget : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string? name);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] private static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dstDc, ref POINT dst, ref SIZE size, IntPtr srcDc, ref POINT src, int key, ref BLENDFUNCTION blend, uint flags);
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr h, IntPtr dc);

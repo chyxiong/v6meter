@@ -37,7 +37,11 @@ public static class InterfaceMapBuilder
                 : null;
 
             var (kind, hvExt) = InterfaceKindRules.Decide(new AdapterFacts(nic.Name, nic.Description, nic.NetworkInterfaceType, present, hasGw));
-            var info = new InterfaceInfo(index, nic.Name, nic.Description, kind, hvExt);
+            var info = new InterfaceInfo(index, nic.Name, nic.Description, kind, hvExt)
+            {
+                IsUplink = nic.OperationalStatus == OperationalStatus.Up && (hasGw ||
+                    props.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetworkV6 && !g.Address.Equals(IPAddress.IPv6Any)))
+            };
             adapters.Add((info, addresses));
         }
         return new InterfaceMap(adapters, degraded);

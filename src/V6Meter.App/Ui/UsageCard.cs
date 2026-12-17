@@ -3,9 +3,7 @@ using V6Meter.Core.Formatting;
 namespace V6Meter.App.Ui;
 
 /// <summary>
-/// Usage tile: IPv4 used since v6meter started (nothing is kept across runs; the school's own record is the
-/// monthly figure) and, once queried, the school's monthly usage against the quota. Plus three actions
-/// (query usage, log in, config / run as admin) that switch to short captions when the card is narrow.
+/// Usage since startup, and the school's monthly record only on a verified campus connection.
 /// </summary>
 internal sealed class UsageCard : Card
 {
@@ -14,6 +12,7 @@ internal sealed class UsageCard : Card
     private readonly Font _unit = new(Theme.NumberFamily, 11f);
     private readonly Font _small = new(Theme.UiFamily, 8.75f);
     private UsageView? _view;
+    private readonly ToolTip _tip = new();
 
     public FlatButton QueryButton { get; } = new() { Text = "查询校园网用量" };
     public FlatButton LoginButton { get; } = new() { Text = "登录校园网" };
@@ -25,7 +24,8 @@ internal sealed class UsageCard : Card
 
     public UsageCard()
     {
-        SetLabels(QueryButton, "查询校园网用量", "查询用量");
+        LoginButton.Visible = false;
+        SetLabels(QueryButton, "检测校园网", "检测校园网");
         SetLabels(LoginButton, "登录校园网", "登录");
         SetLabels(ConfigButton, "打开配置", "配置");
         Controls.Add(QueryButton);
@@ -51,7 +51,20 @@ internal sealed class UsageCard : Card
     {
         if (v == _view)
             return;
+        bool campusChanged = _view?.Network.Campus != v.Network.Campus;
         _view = v;
+        if (campusChanged)
+        {
+            LoginButton.Visible = v.Network.Campus;
+            if (v.Network.Campus)
+                SetLabels(QueryButton, "查询校园网用量", "查询用量");
+            else
+                SetLabels(QueryButton, "检测校园网", "检测校园网");
+        }
+        string tip = v.ShowEstimate
+            ? "按本地规则估算，已排除识别出的热点流量。切换网络不会清零，可能包含其他网络的流量。\n月用量以学校记录为准。"
+            : "本次运行累计的 IPv4 和原生 IPv6 下载量，包含所有网络。";
+        if (_tip.GetToolTip(this) != tip) _tip.SetToolTip(this, tip);
         Invalidate();
     }
 
@@ -63,7 +76,7 @@ internal sealed class UsageCard : Card
         _layingOut = true;
         try
         {
-            var row = new[] { QueryButton, LoginButton, ConfigButton };
+            FlatButton[] row = _view?.Network.Campus == true ? [QueryButton, LoginButton, ConfigButton] : [QueryButton, ConfigButton];
             int gap = S(8), available = Width - Padding.Horizontal;
             foreach (bool compact in new[] { false, true })
             {
@@ -94,9 +107,11 @@ internal sealed class UsageCard : Card
             return;
 
         int titleH = _title.Height;
-        TextRenderer.DrawText(g, v.UserMode ? "本次运行 IPv4 下行" : "本次运行计费 IPv4", _title, new Rectangle(c.X, c.Y, c.Width, titleH), p.Text, Draw.Left);
+        string title = v.ShowEstimate ? "本次计费估算" : v.UserMode ? "本次下载估算" : "本次下载";
         string since = v.Since.Date == DateTime.Today ? $"{v.Since:HH:mm} 起" : $"{v.Since:M月d日 HH:mm} 起";
-        TextRenderer.DrawText(g, v.UserMode ? $"估算 · {since}" : since, _small, new Rectangle(c.X, c.Y, c.Width, titleH), p.TextSecondary, Draw.Right);
+        int titleWidth = TextRenderer.MeasureText(g, title, _title, Size.Empty, TextFormatFlags.NoPadding).Width + S(8);
+        TextRenderer.DrawText(g, title, _title, new Rectangle(c.X, c.Y, titleWidth, titleH), p.Text, Draw.Left);
+        TextRenderer.DrawText(g, since, _small, new Rectangle(c.X + titleWidth, c.Y, c.Width - titleWidth, titleH), p.TextSecondary, Draw.Right | TextFormatFlags.EndEllipsis);
 
         var (num, unit) = Draw.Split(ByteFormat.Size(v.RunBytes));
         int y = c.Y + titleH + S(6);
@@ -107,7 +122,7 @@ internal sealed class UsageCard : Card
         y += numSize.Height + S(8);
 
         string note;
-        if (v.Campus is { } campus)
+        if (v.Network.Campus && v.Campus is { } campus)
         {
             // The school's monthly figure (already ×2) against the quota.
             if (v.QuotaBytes > 0)
@@ -123,11 +138,13 @@ internal sealed class UsageCard : Card
             }
             // One line when the bar is shown (two lines would run into the buttons).
             note = v.QuotaBytes > 0
-                ? $"学校记录 {ByteFormat.Size(campus.ActualFlowBytes)} / {ByteFormat.Size(v.QuotaBytes)}（{v.CampusAt:HH:mm}）"
+                ? $"学校本月 {ByteFormat.Size(campus.ActualFlowBytes)} / {ByteFormat.Size(v.QuotaBytes)}（{v.CampusAt:HH:mm}）"
                 : $"学校记录本月已用 {ByteFormat.Size(campus.ActualFlowBytes)}（{v.CampusAt:HH:mm} 查询）";
         }
+        else if (v.Network.Campus)
+            note = v.LoginNote ?? "已识别校园网，登录后可查询本月用量。";
         else
-            note = v.LoginNote ?? "关闭后清零。本月用量以学校记录为准，点“查询校园网用量”查看";
+            note = "全部网络 · IPv4 与原生 IPv6 下行合计";
 
         int noteBottom = QueryButton.Top - S(4);
         TextRenderer.DrawText(g, note, _small, new Rectangle(c.X, y, c.Width, Math.Max(0, noteBottom - y)), p.TextSecondary,
@@ -138,7 +155,7 @@ internal sealed class UsageCard : Card
     {
         if (disposing)
         {
-            _title.Dispose(); _big.Dispose(); _unit.Dispose(); _small.Dispose();
+            _tip.Dispose(); _title.Dispose(); _big.Dispose(); _unit.Dispose(); _small.Dispose();
         }
         base.Dispose(disposing);
     }

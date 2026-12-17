@@ -38,7 +38,6 @@ internal sealed class ProcessGrid : DataGridView
     public void ApplyTheme()
     {
         var p = Theme.Current;
-        int pad = LogicalToDeviceUnits(10);
         BackgroundColor = p.Card;
         GridColor = p.Border;
         ColumnHeadersHeight = LogicalToDeviceUnits(36);
@@ -49,17 +48,30 @@ internal sealed class ProcessGrid : DataGridView
         var h = ColumnHeadersDefaultCellStyle;
         h.BackColor = h.SelectionBackColor = p.Card;
         h.ForeColor = h.SelectionForeColor = p.TextSecondary;
-        h.Padding = new Padding(pad, 0, pad, 0);
 
         var d = DefaultCellStyle;
         d.BackColor = p.Card;
         d.ForeColor = p.Text;
         d.SelectionBackColor = p.Selection;
         d.SelectionForeColor = p.Text;
-        d.Padding = new Padding(pad, 0, pad, 0);
+        UpdatePadding();
 
         Theme.ApplyControlTheme(this);
         Invalidate();
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        if (IsHandleCreated) UpdatePadding();
+    }
+
+    private void UpdatePadding()
+    {
+        int pad = LogicalToDeviceUnits(Width < LogicalToDeviceUnits(900) ? 3 : 10);
+        var padding = new Padding(pad, 0, pad, 0);
+        if (DefaultCellStyle.Padding == padding) return;
+        ColumnHeadersDefaultCellStyle.Padding = DefaultCellStyle.Padding = padding;
     }
 
     protected override void OnCellFormatting(DataGridViewCellFormattingEventArgs e)

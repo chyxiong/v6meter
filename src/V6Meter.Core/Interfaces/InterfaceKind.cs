@@ -14,7 +14,10 @@ public enum InterfaceKind
     Loopback,
 }
 
-public sealed record InterfaceInfo(int Index, string Name, string Description, InterfaceKind Kind, bool IsHyperVExternal = false);
+public sealed record InterfaceInfo(int Index, string Name, string Description, InterfaceKind Kind, bool IsHyperVExternal = false)
+{
+    public bool IsUplink { get; init; }
+}
 
 /// <summary>What we know about an adapter when deciding its kind.</summary>
 /// <param name="ConnectorPresent">From MSFT_NetAdapter (same source as Get-NetAdapter -Physical); null if the adapter is not listed there.</param>

@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.Win32;
 using V6Meter.App.Ui;
 using V6Meter.Core;
+using V6Meter.Core.Aggregation;
 using V6Meter.Core.Alerts;
 using V6Meter.Core.Billing;
 using V6Meter.Core.Campus;
@@ -12,6 +13,7 @@ using V6Meter.Core.Config;
 using V6Meter.Core.Etw;
 using V6Meter.Core.Formatting;
 using V6Meter.Core.Hotspot;
+using V6Meter.Core.Interfaces;
 using V6Meter.Core.Startup;
 
 namespace V6Meter.App;
@@ -51,6 +53,11 @@ internal sealed partial class TrayApp : ApplicationContext
     private MainForm? _form;
     private bool _hot;
     private CampusStatus? _campus;
+    private CampusState _campusState;
+    private int _campusRequest;
+    private PublicRoutes? _routes;
+    private long _nextRouteCheck;
+    private bool _checkingRoutes;
     private DateTime _campusAt;
     private bool _exiting;
     private readonly string? _renderPath;
@@ -154,7 +161,7 @@ internal sealed partial class TrayApp : ApplicationContext
         CheckAutostartLocation();
         _ = AutoQueryCampusAsync().ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); // never surfaces errors
         _campusRefresh.Tick += async (s, e) => await RefreshCampusSilentlyAsync();
-        _networkDebounce.Tick += async (s, e) => { _networkDebounce.Stop(); if (_campus == null) await RefreshCampusSilentlyAsync(); };
+        _networkDebounce.Tick += async (s, e) => { _networkDebounce.Stop(); await RefreshCampusSilentlyAsync(); };
         if (renderPath == null)
             _campusRefresh.Start();
         System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
@@ -186,7 +193,7 @@ internal sealed partial class TrayApp : ApplicationContext
         menu.Items.Add(BuildHotspotSplitMenu(menu));
         menu.Items.Add("打开配置文件", null, (s, e) => OpenConfig());
         if (Mode == MeterMode.User)
-            menu.Items.Add("以管理员身份运行（显示进程、区分收费流量）", null, (s, e) => RestartElevated());
+            menu.Items.Add("以管理员身份运行（显示进程、支持热点分流）", null, (s, e) => RestartElevated());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, (s, e) => Exit());
         return menu;
@@ -233,7 +240,7 @@ internal sealed partial class TrayApp : ApplicationContext
         {
             Caption = "v6meter",
             Heading = "暂停超速提醒？",
-            Text = "暂停期间不再弹出超速通知；收费 IPv4 速度过高时，任务栏上那一行照样会变红。\n之后也可以在托盘右键菜单的“超速提醒”里恢复。",
+            Text = "暂停期间不再弹出超速通知，超过阈值时任务栏上的 IPv4 速率仍会变红。\n之后也可以在托盘右键菜单的“超速提醒”里恢复。",
             Icon = TaskDialogIcon.Information,
             Buttons = { hour, today, keep },
             DefaultButton = keep,
@@ -266,13 +273,36 @@ internal sealed partial class TrayApp : ApplicationContext
         _widget.Show();
     }
 
+    private async Task RefreshRoutesAsync()
+    {
+        if (_checkingRoutes || Environment.TickCount64 < _nextRouteCheck) return;
+        _checkingRoutes = true;
+        _nextRouteCheck = Environment.TickCount64 + (_form?.Visible == true ? 3000 : 15000);
+        try
+        {
+            var routes = await Task.Run(() => PublicRoutes.Read(_hotspotNetwork.BestInterface));
+            if (!_exiting && _nextRouteCheck != 0) _routes = routes;
+        }
+        catch (Exception ex)
+        {
+            _routes = new PublicRoutes(default, default);
+            Trace.TraceWarning("Route display unavailable: {0}", ex.GetType().Name);
+        }
+        finally { _checkingRoutes = false; }
+    }
+
     private void OnSnapshot(MeterSnapshot snap)
     {
         if (_exiting)
             return;
 
-        // Since this run started. Admin: billed IPv4 by the configured rules. User mode: estimated IPv4 download.
+        _ = RefreshRoutesAsync();
+        var network = NetworkView.Create(snap.Interfaces, _routes, _campusState, _hotspot.Active,
+            _hotspotRecovery.Pending, snap.Total);
+        // Keep the queried comparison independent of which metric is currently on the card.
         _runBytes = Mode == MeterMode.Admin ? BillingRules.BilledBytes(snap.Total, _config) : snap.Total.V4(NetDirection.Recv);
+        var usage = new UsageView(_runBytes, ProcessRanking.TotalDown(snap.Total),
+            _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, network, AutoLoginNote(), HotspotBanner);
 
         // Rate alert on billed download. Admin mode names the top process; user mode only has the estimated total.
         long billedDown = BillingRules.BilledDown(snap.LastSecond, _config);
@@ -286,21 +316,19 @@ internal sealed partial class TrayApp : ApplicationContext
                 .FirstOrDefault();
         var alert = _rateAlerter.Update(snap.Time, billedDown, top);
         if (alert != null)
-            Notify("IPv4 计费流量偏高", (Mode == MeterMode.User
+            Notify(usage.ShowEstimate ? "IPv4 计费估算偏高" : "IPv4 下载速率偏高", (Mode == MeterMode.User
                 ? $"IPv4 流量约 {alert.MiBPerSec:F1} MB/s（估算）。以管理员身份运行可以看到是哪个进程。"
-                : $"IPv4 计费流量 {alert.MiBPerSec:F1} MB/s，主要来自 {alert.ProcessName}") + "\n点击此通知可暂停提醒", ToolTipIcon.Warning, rateAlert: true);
+                : $"按本地规则统计 {alert.MiBPerSec:F1} MB/s，主要来自 {alert.ProcessName}") + "\n点击此通知可暂停提醒", ToolTipIcon.Warning, rateAlert: true);
 
         if (_rateAlerter.IsAbove != _hot)
         {
             _hot = _rateAlerter.IsAbove;
             _tray.Icon = _hot ? _icons.Hot : _icons.Normal;
         }
-        _tray.Text = Tooltip(snap);
+        _tray.Text = Tooltip(snap, network);
         _widget?.SetRates(snap.LastSecond.V4(NetDirection.Recv), snap.LastSecond.V6(NetDirection.Recv), _hot);
 
-        _form?.UpdateView(snap, new UsageView(_runBytes, _since, Mode == MeterMode.User, _campus, _campusAt,
-            QuotaBytes, AutoLoginNote(), _hotspot.Active != null && !_hotspotRecovery.Pending,
-            HotspotBanner));
+        _form?.UpdateView(snap, usage);
 
         if (_renderPath != null && ++_ticks == 12 && _form != null)
         {
@@ -312,16 +340,20 @@ internal sealed partial class TrayApp : ApplicationContext
         }
     }
 
-    private string Tooltip(MeterSnapshot snap)
+    private string Tooltip(MeterSnapshot snap, NetworkView network)
     {
         string s = $"v4 ↓{ByteFormat.Compact(snap.LastSecond.V4(NetDirection.Recv))} | v6 ↓{ByteFormat.Compact(snap.LastSecond.V6(NetDirection.Recv))}";
         if (Mode == MeterMode.User)
             s += "（估算）";
+        s += $"\n{network.State}";
+        if (network.ShowHotspot) s += $" · 热点累计 {network.HotspotText}";
+        s += $"\nv4 → {network.IPv4}  |  v6 → {network.IPv6}";
         return s.Length > 127 ? s[..127] : s;
     }
 
     private void ShowMainWindow()
     {
+        _nextRouteCheck = 0;
         if (_form == null)
         {
             _form = new MainForm(Mode) { Icon = _icons.Normal };
@@ -404,20 +436,28 @@ internal sealed partial class TrayApp : ApplicationContext
     private bool _querying;
 
     /// <summary>
-    /// Queries the campus portal; on success the result is kept for the usage card. A network error and a
-    /// page without the usage fields (e.g. the login page when not logged in) both count as "no data".
+    /// Only the latest request on the current network can update the usage card.
     /// </summary>
     private async Task<(CampusStatus? Status, string? Error)> TryQueryCampusAsync()
     {
+        int request = ++_campusRequest;
+        int? index = _hotspot.Active?.Campus.Index;
         try
         {
-            var status = await CampusPortal.QueryAsync(interfaceIndex: () => _hotspot.Active?.Campus.Index);
+            var status = await CampusPortal.ReadAsync(_autoLoginCts.Token, () => index);
+            if (request != _campusRequest || _exiting) return (null, "网络已变化，请重新检测");
+            _campusState = CampusState.Detected;
             _campus = status;
             _campusAt = DateTime.Now;
             return (status, null);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidDataException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
         {
+            if (request == _campusRequest && !_exiting)
+            {
+                _campusState = CampusState.Undetected;
+                _campus = null;
+            }
             return (null, ex.Message);
         }
     }
@@ -433,22 +473,24 @@ internal sealed partial class TrayApp : ApplicationContext
             await Task.Delay(delay);
             if (_exiting || _campus != null)
                 return;
-            if (_querying)
-                continue; // a manual query is running and reports its own result
+            if (_querying || _refreshing || _networkDebounce.Enabled)
+                continue;
             if ((await TryQueryCampusAsync()).Status != null)
                 return;
         }
     }
 
     /// <summary>
-    /// Silent background refresh (hourly, and after a network change while there is no figure yet). A failure
-    /// keeps the last figure, which is shown with its query time.
+    /// Silent background refresh after login, hourly and after each network change.
     /// </summary>
     private async Task RefreshCampusSilentlyAsync()
     {
         // Its own flag, so a click during a background query is never swallowed.
         if (_exiting || _querying || _refreshing)
+        {
+            if (!_exiting && _campusState == CampusState.Checking) _networkDebounce.Start();
             return;
+        }
         _refreshing = true;
         try { await TryQueryCampusAsync(); }
         finally { _refreshing = false; }
@@ -456,15 +498,28 @@ internal sealed partial class TrayApp : ApplicationContext
 
     private bool _refreshing;
 
+    private void InvalidateNetwork() => _ui.Post(_ =>
+    {
+        if (_exiting) return;
+        _routes = null;
+        _nextRouteCheck = 0;
+        ++_campusRequest;
+        _campusState = CampusState.Checking;
+        _campus = null;
+        _networkDebounce.Stop();
+        _networkDebounce.Start();
+    }, null);
+
     private void OnNetworkAddressChanged(object? sender, EventArgs e)
     {
         _autoLogin.NetworkChanged();
         ScheduleHotspotCheck();
-        _ui.Post(_ => { if (_campus == null && !_exiting) { _networkDebounce.Stop(); _networkDebounce.Start(); } }, null);
+        InvalidateNetwork();
     }
 
     private void OnNetworkAvailabilityChanged(object? sender, System.Net.NetworkInformation.NetworkAvailabilityEventArgs e)
     {
+        InvalidateNetwork();
         ScheduleHotspotCheck();
         if (e.IsAvailable)
             _autoLogin.NetworkChanged();
@@ -676,6 +731,7 @@ internal sealed partial class TrayApp : ApplicationContext
         if (_querying)
             return;
         _querying = true;
+        _form?.SetQueryBusy(true);
         try
         {
             await QueryCampusCoreAsync();
@@ -687,16 +743,19 @@ internal sealed partial class TrayApp : ApplicationContext
         finally
         {
             _querying = false;
+            if (!_exiting) _form?.SetQueryBusy(false);
         }
     }
 
     private async Task QueryCampusCoreAsync()
     {
         var (status, error) = await TryQueryCampusAsync();
+        if (_exiting) return;
         if (status == null)
         {
-            MessageBox.Show(_form, $"没有查到校园网用量。\n\n请检查电脑是否已连接校园网，并且已经成功登录。\n\n（{error}）",
-                "查询校园网用量", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            string message = error == null ? "已识别校园网，暂未查到本月用量。请确认已登录校园网。"
+                : $"暂时无法读取校园网认证页。仍可查看本机流量。\n\n{error}";
+            MessageBox.Show(_form, message, "检测校园网", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -711,7 +770,7 @@ internal sealed partial class TrayApp : ApplicationContext
         text.AppendLine($"账户余额：{status.BalanceYuan:F2} 元");
         text.AppendLine();
         text.AppendLine(Mode == MeterMode.Admin
-            ? $"本次运行（{_since:HH:mm} 起）本工具统计的计费 IPv4：{ByteFormat.Size(_runBytes)}"
+            ? $"本次运行（{_since:HH:mm} 起）按本地规则估算：{ByteFormat.Size(_runBytes)}，可能包含其他网络流量。"
             : $"本次运行（{_since:HH:mm} 起）的 IPv4 下行（估算）：{ByteFormat.Size(_runBytes)}");
         text.AppendLine();
         text.Append("提示：" + CampusPortal.HolidayNote);
@@ -762,6 +821,7 @@ internal sealed partial class TrayApp : ApplicationContext
         if (e.Mode == PowerModes.Resume)
         {
             _engine.NotifyResumed();
+            InvalidateNetwork();
             ScheduleHotspotCheck(resumed: true);
             _autoLogin.NetworkChanged();
         }

@@ -36,6 +36,9 @@ public sealed class TrafficCounters
     /// <summary>"v6" in the main numbers: native IPv6 only; NAT64 is shown separately.</summary>
     public long V6(NetDirection d) => this[TrafficCategory.V6, d];
 
+    /// <summary>Traffic identified on the split target. Native IPv6 is not attributed to the phone.</summary>
+    public long Hotspot(NetDirection d) => this[TrafficCategory.V4Hotspot, d] + this[TrafficCategory.V6Nat64Hotspot, d];
+
     public TrafficCounters Clone()
     {
         var c = new TrafficCounters();

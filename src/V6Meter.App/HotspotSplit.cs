@@ -24,7 +24,11 @@ internal sealed partial class TrayApp
     private void StartHotspot()
     {
         if (!IsElevated) return;
-        _hotspot.Changed += _ => _autoLogin.NetworkChanged();
+        _hotspot.Changed += _ =>
+        {
+            _autoLogin.NetworkChanged();
+            InvalidateNetwork();
+        };
         if (_engine is MeterEngine engine)
             _hotspot.AccountingChanged += engine.SetHotspot;
         _hotspotDebounce.Tick += async (_, _) =>
@@ -148,11 +152,14 @@ internal sealed partial class TrayApp
         owner.Opening += (_, _) =>
         {
             var active = _hotspot.Active;
+            bool unconfirmed = active != null && _routes?.Matches(active) != true;
             root.Text = _hotspotRecovery.Pending ? "热点分流（恢复中）"
+                : unconfirmed ? "热点分流（出口待确认）"
                 : active != null ? "热点分流（已分流）"
                 : _hotspotWarning != null ? "热点分流（请检查出口）" : "热点分流";
             status.Text = _hotspotRecovery.Pending ? "正在恢复热点分流…"
                 : _hotspotAttempt != null ? "正在检查网络…"
+                : unconfirmed ? "尚未确认当前出口，请查看主窗口"
                 : active != null ? $"IPv4 → {active.Target.Name}，IPv6 → {active.Campus.Name}"
                 : _hotspotWarning?.Title ?? _hotspotError ?? (!CanSplit ? "需要管理员完整模式"
                     : AppSettings.HotspotSplitEnabled ? "等待连接" : "未开启");
