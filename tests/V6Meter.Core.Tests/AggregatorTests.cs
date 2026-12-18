@@ -13,6 +13,179 @@ namespace V6Meter.Core.Tests;
 
 public class AggregatorTests
 {
+    [Fact]
+    public void LateBytesAtAConnectionBoundaryKeepTheirOriginalScope()
+    {
+        long second = 10 * Stopwatch.Frequency;
+        var acc = new FlowAccumulator();
+        acc.SetScope(new(UsageNetwork.Ordinary), second);
+        acc.SetScope(default, second + 200);
+        acc.SetScope(new(UsageNetwork.Campus, Eth.Index), second + 500);
+        acc.SetScope(default, second + 900);
+        var flow = Flow(100, NetDirection.Recv, "192.168.100.111", "1.1.1.1", 1);
+        // One PID and one address, same second, reverse arrival after the closed bucket.
+        Assert.Empty(acc.Take(10));
+        acc.Add(10, flow.Key, 200, second + 600);
+        acc.Add(10, flow.Key, 300, second + 400);
+        acc.Add(10, flow.Key, 50000, second + 100);
+        var agg = NewAggregator();
+        var result = agg.AddSecond(acc.Take(11), Map, Resolver, 11);
+        Assert.Equal(50500, result.Traffic.V4(NetDirection.Recv));
+        Assert.Equal(50000, agg.OrdinaryTotal.V4(NetDirection.Recv));
+        Assert.Equal(200, BillingRules.BilledBytes(agg.CampusTotal, new Config.AppConfig()));
+        Assert.Equal(200, result.Campus!.V4(NetDirection.Recv));
+        Assert.Equal(200, Assert.Single(agg.Processes).CampusSecond!.V4(NetDirection.Recv));
+        agg.AddSecond(acc.Take(12), Map, Resolver, 12);
+        Assert.Null(Assert.Single(agg.Processes).CampusSecond);
+    }
+
+    [Fact]
+    public void SplitNeverAddsHotspotOrThirdInterfaceToCampus()
+    {
+        const string subnet = "192.168.100.111";
+        var phoneIp = IPAddress.Parse("192.168.50.8");
+        var phone = new HotspotLink("phone", 8, "USB", "192.168.50.1", true, new HashSet<IPAddress> { phoneIp });
+        var scope = new UsageScope(UsageNetwork.Campus, Eth.Index);
+        var map = new InterfaceMap([(Eth, [IPAddress.Parse(subnet)]),
+            (Eth with { Index = 8 }, [phoneIp]), (Eth with { Index = 9 }, [IPAddress.Parse("10.0.0.3")])]);
+        var acc = new FlowAccumulator();
+        acc.SetScope(scope, 1);
+        acc.SetHotspot(phone, false, 1);
+        foreach (var source in new[] { subnet, phoneIp.ToString(), "10.0.0.3" })
+            acc.Add(10, Flow(100, NetDirection.Recv, source, "1.1.1.1", 1).Key, 100);
+        var agg = NewAggregator();
+        var second = agg.AddSecond(acc.Take(10), map, Resolver, 10);
+        Assert.Equal(100, second.Traffic.Hotspot(NetDirection.Recv));
+        Assert.Equal(100, agg.CampusTotal.V4(NetDirection.Recv));
+        Assert.Equal(300, agg.Total.V4(NetDirection.Recv));
+        Assert.Equal(0, agg.OrdinaryTotal.V4(NetDirection.Recv));
+    }
+
+    [Fact]
+    public void ReindexedPhoneKeepsEarlierTrafficOnHotspot()
+    {
+        var acc = new FlowAccumulator();
+        const string local = "192.168.43.10";
+        var ip = IPAddress.Parse(local);
+        var phone = new HotspotLink("phone", 8, "USB", "192.168.43.1", true, new HashSet<IPAddress> { ip });
+        var usb = new InterfaceInfo(8, "USB", "USB", InterfaceKind.Physical);
+        acc.SetInterfaces(new InterfaceMap([(usb, [ip])]), 10 * Stopwatch.Frequency);
+        acc.SetHotspot(phone, false, 10 * Stopwatch.Frequency);
+        var live = new InterfaceMap([(usb with { Index = 18 }, [ip])]);
+        acc.SetInterfaces(live, 11 * Stopwatch.Frequency);
+        acc.SetHotspot(phone with { Index = 18 }, false, 11 * Stopwatch.Frequency);
+        var flow = Flow(100, NetDirection.Recv, local, "1.1.1.1", 6L << 20);
+        acc.Add(10, flow.Key, flow.Value, 10 * Stopwatch.Frequency + 1);
+        var sec = NewAggregator().AddSecond(acc.Take(10), live, Resolver, 10);
+        Assert.Equal(6L << 20, sec.Traffic.Hotspot(NetDirection.Recv));
+        Assert.Equal(0, BillingRules.BilledDown(sec.Traffic, new Config.AppConfig()));
+        Assert.Equal(6L << 20, sec.EtwByInterface[8].In);
+        Assert.False(sec.EtwByInterface.ContainsKey(18));
+    }
+
+    [Fact]
+    public void MissingEventMapMustNotExemptAnAddressOwnedByAnotherAdapter()
+    {
+        var acc = new FlowAccumulator();
+        const string local = "192.168.100.111";
+        var phone = new HotspotLink("phone", 8, "USB", "192.168.100.1", true, new HashSet<IPAddress> { IPAddress.Parse(local) });
+        acc.SetHotspot(phone, false, 10 * Stopwatch.Frequency);
+        var flow = Flow(100, NetDirection.Recv, local, "1.1.1.1", 1000);
+        acc.Add(10, flow.Key, flow.Value);
+        var sec = NewAggregator().AddSecond(acc.Take(10), Map, Resolver, 10);
+        Assert.Equal(0, sec.Traffic.Hotspot(NetDirection.Recv));
+        Assert.Equal(1000, BillingRules.BilledDown(sec.Traffic, new Config.AppConfig()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedAddressMustNotHideASecondUplinkOrImplyHotspotUsage(bool phoneFirst)
+    {
+        var dup = IPAddress.Parse("10.0.0.2");
+        var campus = Eth with { IsUplink = true };
+        var phone = new InterfaceInfo(11, "WLAN", "Phone", InterfaceKind.Physical) { IsUplink = true };
+        var map = new InterfaceMap([(phoneFirst ? phone : campus, [dup]), (phoneFirst ? campus : phone, [dup])]);
+        Assert.True(PublicRoutes.Read(_ => campus.Index).Multiple(map));
+        Assert.Equal(2, map.AddressedPhysical.Count);
+        Assert.Null(map.Find(dup));
+        Assert.True(map.IsLocal(dup));
+        var acc = new FlowAccumulator();
+        acc.SetInterfaces(map, 1);
+        acc.SetHotspot(new("phone", phone.Index, "WLAN", "10.0.0.1", true, new HashSet<IPAddress> { dup }), false, 1);
+        var flow = Flow(100, NetDirection.Recv, dup.ToString(), "1.1.1.1", 4000);
+        acc.Add(10, flow.Key, flow.Value);
+        // Even if the conflict clears before settlement, the earlier bytes are ambiguous.
+        var live = new InterfaceMap([(phone, [dup])]);
+        var sec = NewAggregator().AddSecond(acc.Take(10), live, Resolver, 10);
+        Assert.Equal(0, sec.Traffic.Hotspot(NetDirection.Recv));
+        Assert.Equal(4000, BillingRules.BilledDown(sec.Traffic, new Config.AppConfig()));
+        Assert.Empty(sec.EtwByInterface);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RemovingTunDoesNotRebillInnerBytesEvenWhenLate(bool late)
+    {
+        var acc = new FlowAccumulator();
+        const string physical = "192.168.100.111", tun = "192.168.195.91";
+        long start = 10 * Stopwatch.Frequency;
+        var live = new InterfaceMap([(Eth, [IPAddress.Parse(physical)])]);
+        acc.SetInterfaces(Map, start);
+        acc.SetInterfaces(live, start + 100);
+        if (late) Assert.Empty(acc.Take(10));
+        foreach (var addr in new[] { physical, tun })
+        {
+            var flow = Flow(100, NetDirection.Recv, addr, "1.1.1.1", 6L << 20);
+            acc.Add(10, flow.Key, flow.Value, start + 50);
+        }
+        var sec = NewAggregator().AddSecond(acc.Take(late ? 11 : 10), live, Resolver);
+        Assert.Equal(6L << 20, BillingRules.BilledDown(sec.Traffic, new Config.AppConfig()));
+        Assert.Equal(6L << 20, sec.Traffic[TrafficCategory.Virtual, NetDirection.Recv]);
+        Assert.Equal(6L << 20, sec.EtwByInterface[25].In);
+    }
+
+    [Fact]
+    public void SameFlowWithTwoOwnersWithinASecondUsesEachMap()
+    {
+        var acc = new FlowAccumulator();
+        const string local = "192.168.195.91";
+        long start = 10 * Stopwatch.Frequency;
+        var live = new InterfaceMap([(Eth, [IPAddress.Parse(local)])]);
+        acc.SetInterfaces(Map, start);
+        acc.MarkInterfacesChanged(start + 100);
+        acc.MarkInterfacesChanged(start + 200);
+        var flow = Flow(100, NetDirection.Recv, local, "1.1.1.1", 1);
+        acc.Add(10, flow.Key, 2000, start + 100);
+        acc.SetInterfaces(live, start + 300);
+        acc.Add(10, flow.Key, 1000, start + 99);
+        var sec = NewAggregator().AddSecond(acc.Take(10), live, Resolver);
+        Assert.Equal(2000, sec.Traffic[TrafficCategory.V4Billed, NetDirection.Recv]);
+        Assert.Equal(1000, sec.Traffic[TrafficCategory.Virtual, NetDirection.Recv]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LateAndSkippedBytesUseEventTimeForRecycledPid(bool late)
+    {
+        var acc = new FlowAccumulator();
+        var resolver = new ProcessResolver();
+        var t = new DateTime(2026, 10, 10, 1, 0, 0, DateTimeKind.Utc);
+        const uint pid = 0xffffffce;
+        resolver.OnProcessStart(new(pid, t, @"C:\dummy\old.exe") { TimestampQpc = 100 * Stopwatch.Frequency });
+        resolver.OnProcessStart(new(pid, t.AddSeconds(2), @"C:\dummy\new.exe") { TimestampQpc = 102 * Stopwatch.Frequency });
+        var flow = Flow(pid, NetDirection.Recv, "192.168.100.111", "1.1.1.1", 1000);
+        if (late) acc.Take(101);
+        acc.Add(101, flow.Key, flow.Value, 101 * Stopwatch.Frequency + 1);
+        acc.Add(102, flow.Key, 2000, 102 * Stopwatch.Frequency + 1);
+        var agg = NewAggregator();
+        agg.AddSecond(acc.Take(102), Map, resolver, 102);
+        Assert.Equal(1000, agg.Processes.Single(p => p.Identity.ExePath == @"C:\dummy\old.exe").Total.V4(NetDirection.Recv));
+        Assert.Equal(2000, agg.Processes.Single(p => p.Identity.ExePath == @"C:\dummy\new.exe").Total.V4(NetDirection.Recv));
+    }
+
     private sealed class FakeResolver(Dictionary<uint, ProcessIdentity> ids) : IProcessResolver
     {
         public ProcessIdentity Resolve(uint pid, long second = long.MaxValue) => ids.TryGetValue(pid, out var id) ? id : ProcessNaming.Unknown(pid);
@@ -254,7 +427,11 @@ public class AggregatorTests
         acc.Add(9, KeyA, 7);   // arrived after second 10 was closed
         acc.Add(10, KeyA, 5);
         acc.Add(11, KeyA, 300);
-        Assert.Equal(312, acc.Take(11)[KeyA]); // nothing is lost
+        var all = acc.Take(11);
+        Assert.Equal(312, all.Values.Sum());
+        Assert.Equal(7, all[KeyA with { OriginalSecond = 9 }]);
+        Assert.Equal(5, all[KeyA with { OriginalSecond = 10 }]);
+        Assert.Equal(300, all[KeyA]);
     }
 
     [Fact]
@@ -265,7 +442,11 @@ public class AggregatorTests
         acc.Add(6, KeyA, 1);
         acc.Add(8, KeyA, 2);
         acc.Add(9, KeyA, 4);
-        Assert.Equal(7, acc.Take(9)[KeyA]); // catching up after a gap merges 6..9 instead of dropping them
+        var all = acc.Take(9);
+        Assert.Equal(7, all.Values.Sum()); // catching up after a gap includes 6..9
+        Assert.Equal(1, all[KeyA with { OriginalSecond = 6 }]);
+        Assert.Equal(2, all[KeyA with { OriginalSecond = 8 }]);
+        Assert.Equal(4, all[KeyA]);
         Assert.Empty(acc.Take(10));
     }
 }

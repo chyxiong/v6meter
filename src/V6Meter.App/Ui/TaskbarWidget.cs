@@ -1,13 +1,14 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
-using V6Meter.Core.Formatting;
+using V6Meter.Core.Config;
 
 namespace V6Meter.App.Ui;
 
 /// <summary>
-/// Two-line v4/v6 download readout sitting on the taskbar, left of the notification area (and left of
+/// Traffic readout sitting on the taskbar, left of the notification area (and left of
 /// TrafficMonitor if it is there).
 /// Verified on Win11: a window parented into Shell_TrayWnd is composited underneath the XAML taskbar and
 /// is barely visible, so this is a top-level topmost, non-activating, per-pixel-alpha window placed over
@@ -15,8 +16,8 @@ namespace V6Meter.App.Ui;
 /// </summary>
 internal sealed class TaskbarWidget : Form
 {
-    private long _v4, _v6;
-    private bool _hot;
+    private TaskbarReadout _readout = TaskbarReadout.Create(0, 0, 0, false, WidgetLayout.Protocols);
+    private int _measuredDpi, _width;
     private Rectangle _lastBounds;
     private bool _taskbarLight = ReadTaskbarLight();
     private readonly WinEventDelegate _onForeground;
@@ -56,10 +57,15 @@ internal sealed class TaskbarWidget : Form
         _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _onForeground, 0, 0, WINEVENT_OUTOFCONTEXT);
     }
 
-    public void SetRates(long v4Down, long v6Down, bool hot)
+    public void SetRates(long v4Down, long v6Down, bool hot) =>
+        SetRates(v4Down, v6Down, 0, hot, WidgetLayout.Protocols);
+
+    public void SetRates(long v4Down, long v6Down, long upload, bool hot, WidgetLayout layout)
     {
-        bool changed = v4Down != _v4 || v6Down != _v6 || hot != _hot;
-        (_v4, _v6, _hot) = (v4Down, v6Down, hot);
+        var next = TaskbarReadout.Create(v4Down, v6Down, upload, hot, layout);
+        bool changed = _readout != next;
+        if (next.Protocols != _readout.Protocols) _measuredDpi = 0;
+        _readout = next;
         if (Reposition() || changed)
             Render();
     }
@@ -70,7 +76,7 @@ internal sealed class TaskbarWidget : Form
         if (IsDisposed || !IsHandleCreated)
             return false;
         var tray = FindWindow("Shell_TrayWnd", null);
-        if (tray == IntPtr.Zero || !GetWindowRect(tray, out var tr) || !IsWindowVisible(tray) || FullscreenAppActive())
+        if (tray == IntPtr.Zero || !GetWindowRect(tray, out var tr) || !IsWindowVisible(tray) || IsFullscreenActive())
         {
             HideWidget();
             return false;
@@ -146,14 +152,17 @@ internal sealed class TaskbarWidget : Form
 
     private int MeasureWidth()
     {
+        if (_measuredDpi == DeviceDpi) return _width;
         // Measure on a 96-dpi bitmap like Render() draws (fonts are pre-scaled to the monitor DPI), and use a
         // fixed width for the widest value so the widget does not jitter as numbers change.
         using var bmp = new Bitmap(1, 1);
         using var g = Graphics.FromImage(bmp);
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         using var bold = NewFont(FontStyle.Bold); // the hot v4 line is bold, so size for that
-        float width = g.MeasureString("888.88 MB/s", bold, PointF.Empty, StringFormat.GenericTypographic).Width;
-        return (int)Math.Ceiling(width) + LogicalToDeviceUnits(12);
+        string sample = _readout.Protocols ? "8888.88 MB/s" : "↑↓ 8888.88 MB/s";
+        float width = g.MeasureString(sample, bold, PointF.Empty, StringFormat.GenericTypographic).Width;
+        _measuredDpi = DeviceDpi;
+        return _width = (int)Math.Ceiling(width) + LogicalToDeviceUnits(12);
     }
 
     private void Render()
@@ -168,23 +177,30 @@ internal sealed class TaskbarWidget : Form
             g.Clear(Color.FromArgb(1, 0, 0, 0));
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            var colors = _taskbarLight ? TaskbarColors.Light : TaskbarColors.Dark;
-            using var regular = NewFont();
-            using var bold = NewFont(FontStyle.Bold);
-            float lineH = LogicalToDeviceUnits(LinePitch);
-            float top = (h - lineH * 2) / 2f;
-            // No labels: v4 is always the top line and orange, v6 the bottom line and teal.
-            DrawLine(g, _v4, _hot ? colors.Hot : colors.V4, _hot ? bold : regular, top, lineH, w);
-            DrawLine(g, _v6, colors.V6, regular, top + lineH, lineH, w);
+            DrawReadout(g, w, h);
         }
         Present(bmp);
     }
 
-    private void DrawLine(Graphics g, long rate, Color color, Font font, float y, float lineH, int w)
+    private void DrawReadout(Graphics g, int w, int h)
+    {
+        var colors = _taskbarLight ? TaskbarColors.Light : TaskbarColors.Dark;
+        var neutral = _taskbarLight ? Color.FromArgb(0x20, 0x20, 0x20) : Color.WhiteSmoke;
+        using var regular = NewFont();
+        using var bold = NewFont(FontStyle.Bold);
+        float lineH = LogicalToDeviceUnits(LinePitch);
+        float top = (h - lineH * (_readout.Second == null ? 1 : 2)) / 2f;
+        Color first = _readout.Highlight ? colors.Hot : _readout.Protocols ? colors.V4 : neutral;
+        DrawLine(g, _readout.First, first, _readout.Highlight ? bold : regular, top, lineH, w);
+        if (_readout.Second is { } second)
+            DrawLine(g, second, _readout.Protocols ? colors.V6 : neutral, regular, top + lineH, lineH, w);
+    }
+
+    private void DrawLine(Graphics g, string text, Color color, Font font, float y, float lineH, int w)
     {
         using var sf = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
         using var brush = new SolidBrush(color);
-        g.DrawString(ByteFormat.Rate(rate), font, brush, new RectangleF(0, y, w - LogicalToDeviceUnits(6), lineH), sf);
+        g.DrawString(text, font, brush, new RectangleF(0, y, w - LogicalToDeviceUnits(6), lineH), sf);
     }
 
     private void Present(Bitmap bmp)
@@ -252,8 +268,23 @@ internal sealed class TaskbarWidget : Form
         return key?.GetValue("SystemUsesLightTheme") is int v && v != 0;
     }
 
-    private static bool FullscreenAppActive() =>
-        SHQueryUserNotificationState(out int state) == 0 && state is QUNS_BUSY or QUNS_RUNNING_D3D_FULL_SCREEN or QUNS_PRESENTATION_MODE;
+    // Also used by game mode when the user has turned the widget off. Shell "busy"
+    // and presentation mode alone are not evidence of a fullscreen window.
+    internal static bool IsFullscreenActive()
+    {
+        var window = GetForegroundWindow();
+        if (window == IntPtr.Zero || !IsWindowVisible(window) || IsIconic(window)
+            || !GetClientRect(window, out var rect)) return false;
+        var topLeft = new POINT();
+        if (!ClientToScreen(window, ref topLeft)) return false;
+        var className = new StringBuilder(256);
+        if (GetClassName(window, className, className.Capacity) == 0) return false;
+        bool maximizedWithCaption = IsZoomed(window) && (GetWindowLong(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+        var bounds = new Rectangle(topLeft.x, topLeft.y, rect.R - rect.L, rect.B - rect.T);
+        bool exclusive = SHQueryUserNotificationState(out int state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN;
+        return FullscreenRules.IsFullscreen(className.ToString(), maximizedWithCaption,
+            bounds, Screen.FromHandle(window).Bounds, exclusive);
+    }
 
     protected override void Dispose(bool disposing)
     {
@@ -272,7 +303,7 @@ internal sealed class TaskbarWidget : Form
     private const uint GW_HWNDPREV = 3;
     private const int ERROR_ACCESS_DENIED = 5;
     private const uint EVENT_SYSTEM_FOREGROUND = 0x0003, WINEVENT_OUTOFCONTEXT = 0;
-    private const int QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4;
+    private const int QUNS_RUNNING_D3D_FULL_SCREEN = 3, GWL_STYLE = -16, WS_CAPTION = 0x00C00000;
     private static readonly IntPtr HWND_TOPMOST = new(-1);
 
     [StructLayout(LayoutKind.Sequential)] private struct RECT { public int L, T, R, B; }
@@ -284,6 +315,13 @@ internal sealed class TaskbarWidget : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string cls, string? name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string? name);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr h, ref POINT point);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder name, int length);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowLong(IntPtr h, int index);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);

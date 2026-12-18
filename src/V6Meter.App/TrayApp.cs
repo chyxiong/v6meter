@@ -23,7 +23,7 @@ namespace V6Meter.App;
 /// on a worker thread and are posted to the UI thread, where all state lives.
 /// Admin mode (elevated): ETW, per-process, classified. User mode (not elevated, or ETW failed): NIC totals
 /// split into v4/v6 by an estimate; no processes.
-/// Usage is only counted for the current run and never stored: the campus portal is the monthly record.
+/// Only today's aggregates persist. The campus portal remains the source of the monthly record.
 /// </summary>
 internal sealed partial class TrayApp : ApplicationContext
 {
@@ -34,18 +34,22 @@ internal sealed partial class TrayApp : ApplicationContext
     private readonly ContextMenuStrip _menu;
     private readonly IMeterEngine _engine;
     private readonly RateAlerter _rateAlerter;
+    private readonly RateHistory _v4History = new(), _v6History = new();
     private readonly DateTime _since = DateTime.Now;
-    private long _runBytes;
+    private long _campusRunBytes;
+    private bool _systemProxy;
+    private bool _quiet;
+    private readonly TrayWarnings _warnings = new();
+    private int _configRevision;
     private readonly FileSystemWatcher? _configWatcher;
     private readonly System.Windows.Forms.Timer _reloadDebounce = new() { Interval = 500 };
-    private readonly CampusNetwork _campusNet;
+    private readonly CampusLoginRoutes _campusRoutes;
     private readonly CampusAutoLogin _autoLogin;
     private readonly CancellationTokenSource _autoLoginCts = new();
     private bool _announcedAutoLogin;
     private AutoLoginState _lastNotifiedLoginState;
-    private readonly System.Windows.Forms.Timer _campusRefresh = new() { Interval = (int)TimeSpan.FromHours(1).TotalMilliseconds };
-    // Addresses change in bursts while a link comes up; query once it has settled.
-    private readonly System.Windows.Forms.Timer _networkDebounce = new() { Interval = (int)TimeSpan.FromSeconds(10).TotalMilliseconds };
+    private readonly System.Windows.Forms.Timer _campusRefresh = new();
+    private readonly CampusRefreshSchedule _campusSchedule = new();
     private TaskbarWidget? _widget;
     private readonly ToolStripMenuItem _autostartItem = new("开机自启");
     private bool _settingAutostart;
@@ -82,6 +86,9 @@ internal sealed partial class TrayApp : ApplicationContext
 
         // Never fails: built-in defaults are used when the file is missing, unreadable or invalid.
         bool configOk = AppConfig.TryLoad(_configPath, out _config, out string? configLoadError);
+        AppSettings.Initialize(_config.PortableMode);
+        _renderPath = renderPath;
+        _quiet = _config.GameMode && TaskbarWidget.IsFullscreenActive();
         var options = _config.ToClassifierOptions(out var configErrors);
         _rateAlerter = new RateAlerter(_config.AlertThresholdMbPerSec, _config.AlertSustainSeconds, TimeSpan.FromMinutes(_config.AlertCooldownMinutes))
         {
@@ -113,8 +120,8 @@ internal sealed partial class TrayApp : ApplicationContext
         _engine.Tick += snap => _ui.Post(_ => OnSnapshot(snap), null);
 
         _hotspot = new(_hotspotNetwork, new HotspotStore());
-        _campusNet = new CampusNetwork(() => _hotspot.Active?.Campus.Index);
-        _autoLogin = new CampusAutoLogin(_campusNet);
+        _campusRoutes = new CampusLoginRoutes(_hotspotNetwork.Links, () => _hotspot.Active?.Campus);
+        _autoLogin = new CampusAutoLogin(_campusRoutes.AttemptAsync);
         _autoLogin.Changed += () => _ui.Post(_ => OnAutoLoginChanged(), null);
         _autoLogin.LoggedIn += gateway => _ui.Post(_ => OnAutoLoggedIn(), null);
 
@@ -128,6 +135,10 @@ internal sealed partial class TrayApp : ApplicationContext
         };
         _tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) ShowMainWindow(); };
         _tray.BalloonTipClicked += (s, e) => { if (_lastNotifyWasRateAlert) AskSnooze(); };
+
+        AppSettings.PreferenceError += OnPreferenceError;
+        if (AppSettings.PreferenceWarning is { } warning) OnPreferenceError(warning);
+        InitializeUsage();
 
         if (AppSettings.ShowTaskbarWidget)
             CreateWidget();
@@ -151,19 +162,19 @@ internal sealed partial class TrayApp : ApplicationContext
         _reloadDebounce.Tick += (s, e) => { _reloadDebounce.Stop(); ReloadConfig(); };
 
         if (!configOk)
-            Notify("配置文件有误，已使用默认设置", configLoadError ?? "", ToolTipIcon.Warning);
+            WarnConfig("配置文件有误，已使用默认设置", configLoadError ?? "");
         else if (configErrors.Count > 0)
-            Notify("配置文件有误", string.Join("\n", configErrors), ToolTipIcon.Warning);
+            WarnConfig("配置文件有误", string.Join("\n", configErrors));
         if (fallbackReason != null)
-            Notify("已切换到普通模式", $"无法创建 ETW 监控会话（{fallbackReason}），v4/v6 改为估算。", ToolTipIcon.Warning);
+            Warn(WarningSource.Monitor, "已切换到普通模式", $"无法创建 ETW 监控会话（{fallbackReason}），v4/v6 改为估算。", () => Mode == MeterMode.User);
 
-        _renderPath = renderPath;
         CheckAutostartLocation();
-        _ = AutoQueryCampusAsync().ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); // never surfaces errors
-        _campusRefresh.Tick += async (s, e) => await RefreshCampusSilentlyAsync();
-        _networkDebounce.Tick += async (s, e) => { _networkDebounce.Stop(); await RefreshCampusSilentlyAsync(); };
-        if (renderPath == null)
-            _campusRefresh.Start();
+        _campusRefresh.Tick += async (_, _) =>
+        {
+            _campusRefresh.Stop();
+            await RefreshCampusSilentlyAsync();
+        };
+        _ = RefreshCampusSilentlyAsync();
         System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
         if (renderPath == null)
@@ -188,10 +199,9 @@ internal sealed partial class TrayApp : ApplicationContext
         _autostartItem.Click += async (s, e) => await SetAutostartAsync(!_autostartItem.Checked);
         menu.Items.Add(_autostartItem);
         menu.Opening += (s, e) => RefreshAutostart();
-        menu.Items.Add(BuildAlertMenu(menu));
-        menu.Items.Add(BuildAutoLoginMenu(menu));
-        menu.Items.Add(BuildHotspotSplitMenu(menu));
-        menu.Items.Add("打开配置文件", null, (s, e) => OpenConfig());
+        AddCampusMenu(menu);
+        menu.Items.Add("设置…", null, (s, e) => ShowSettings());
+        menu.Items.Add("编辑配置文件（高级）", null, (s, e) => OpenConfig());
         if (Mode == MeterMode.User)
             menu.Items.Add("以管理员身份运行（显示进程、支持热点分流）", null, (s, e) => RestartElevated());
         menu.Items.Add(new ToolStripSeparator());
@@ -214,7 +224,7 @@ internal sealed partial class TrayApp : ApplicationContext
         {
             bool snoozed = _rateAlerter.IsSnoozed(DateTime.Now);
             root.Text = snoozed ? "超速提醒（已暂停）" : "超速提醒";
-            status.Text = snoozed ? $"已暂停，{SnoozeEndText(_rateAlerter.SnoozedUntil)}恢复" : "提醒已开启";
+            status.Text = snoozed ? $"已暂停，{SnoozeEndText(_rateAlerter.SnoozedUntil)}恢复" : "仅在校园网下提醒";
             resume.Enabled = snoozed;
         };
         return root;
@@ -280,12 +290,18 @@ internal sealed partial class TrayApp : ApplicationContext
         _nextRouteCheck = Environment.TickCount64 + (_form?.Visible == true ? 3000 : 15000);
         try
         {
-            var routes = await Task.Run(() => PublicRoutes.Read(_hotspotNetwork.BestInterface));
-            if (!_exiting && _nextRouteCheck != 0) _routes = routes;
+            var (routes, proxy) = await Task.Run(() =>
+            {
+                var routes = PublicRoutes.Read(_hotspotNetwork.BestInterface);
+                try { return (routes, _hotspotNetwork.HasSystemProxy()); }
+                catch (Exception) { return (routes, false); }
+            });
+            if (!_exiting && _nextRouteCheck != 0) (_routes, _systemProxy) = (routes, proxy);
         }
         catch (Exception ex)
         {
             _routes = new PublicRoutes(default, default);
+            _systemProxy = false;
             Trace.TraceWarning("Route display unavailable: {0}", ex.GetType().Name);
         }
         finally { _checkingRoutes = false; }
@@ -299,22 +315,16 @@ internal sealed partial class TrayApp : ApplicationContext
         _ = RefreshRoutesAsync();
         var network = NetworkView.Create(snap.Interfaces, _routes, _campusState, _hotspot.Active,
             _hotspotRecovery.Pending, snap.Total);
-        // Keep the queried comparison independent of which metric is currently on the card.
-        _runBytes = Mode == MeterMode.Admin ? BillingRules.BilledBytes(snap.Total, _config) : snap.Total.V4(NetDirection.Recv);
-        var usage = new UsageView(_runBytes, ProcessRanking.TotalDown(snap.Total),
-            _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, network, AutoLoginNote(), HotspotBanner);
+        _quiet = _config.GameMode && TaskbarWidget.IsFullscreenActive();
+        ShowPendingWarning();
+        bool canAlert = ObserveUsage(snap, network);
+        _campusRunBytes = snap.CampusTotal is { } campus
+            ? BillingRules.BilledBytes(campus, _config) : _usage.EstimatedCampusV4;
+        var usage = new UsageView(_campusRunBytes, ProcessRanking.TotalDown(snap.Total),
+            _since, Mode == MeterMode.User, _campus, _campusAt, QuotaBytes, network, AutoLoginNote(), HotspotBanner,
+            _usage.Today, snap.Adapters, _systemProxy);
 
-        // Rate alert on billed download. Admin mode names the top process; user mode only has the estimated total.
-        long billedDown = BillingRules.BilledDown(snap.LastSecond, _config);
-        (string Key, string Name)? top = Mode == MeterMode.User
-            ? ("*", "")
-            : snap.Processes
-                .Select(p => (p, b: BillingRules.BilledDown(p.LastSecond, _config)))
-                .Where(x => x.b > 0)
-                .OrderByDescending(x => x.b)
-                .Select(x => ((string Key, string Name)?)(x.p.Identity.Key, x.p.Identity.DisplayName))
-                .FirstOrDefault();
-        var alert = _rateAlerter.Update(snap.Time, billedDown, top);
+        var alert = _rateAlerter.Update(snap, _config, canAlert, NotificationsMuted);
         if (alert != null)
             Notify(usage.ShowEstimate ? "IPv4 计费估算偏高" : "IPv4 下载速率偏高", (Mode == MeterMode.User
                 ? $"IPv4 流量约 {alert.MiBPerSec:F1} MB/s（估算）。以管理员身份运行可以看到是哪个进程。"
@@ -326,7 +336,10 @@ internal sealed partial class TrayApp : ApplicationContext
             _tray.Icon = _hot ? _icons.Hot : _icons.Normal;
         }
         _tray.Text = Tooltip(snap, network);
-        _widget?.SetRates(snap.LastSecond.V4(NetDirection.Recv), snap.LastSecond.V6(NetDirection.Recv), _hot);
+        var sec = snap.LastSecond;
+        _v4History.Push(snap.Second, sec.V4(NetDirection.Recv), sec.V4(NetDirection.Send));
+        _v6History.Push(snap.Second, sec.V6(NetDirection.Recv), sec.V6(NetDirection.Send));
+        _widget?.SetRates(_v4History.Down, _v6History.Down, _v4History.Up + _v6History.Up, _hot, _config.WidgetLayout);
 
         _form?.UpdateView(snap, usage);
 
@@ -356,10 +369,10 @@ internal sealed partial class TrayApp : ApplicationContext
         _nextRouteCheck = 0;
         if (_form == null)
         {
-            _form = new MainForm(Mode) { Icon = _icons.Normal };
+            _form = new MainForm(Mode, _v4History, _v6History) { Icon = _icons.Normal };
             _form.QueryCampusClicked += async (s, e) => await QueryCampusAsync();
             _form.LoginCampusClicked += async (s, e) => await LoginCampusNowAsync();
-            _form.OpenConfigClicked += (s, e) => OpenConfig();
+            _form.OpenConfigClicked += (s, e) => ShowSettings();
             _form.RunAsAdminClicked += (s, e) => RestartElevated();
             _form.AutostartToggled += async (s, on) => await SetAutostartAsync(on);
             RefreshAutostart();
@@ -406,7 +419,8 @@ internal sealed partial class TrayApp : ApplicationContext
         if (IsElevated)
             _ = SetAutostartAsync(true);
         else
-            Notify("开机自启需要重新开启", "v6meter 换了位置，原来的开机自启已失效。请在托盘菜单中重新勾选“开机自启”。", ToolTipIcon.Warning);
+            Warn(WarningSource.Startup, "开机自启需要重新开启", "v6meter 换了位置，原来的开机自启已失效。请在托盘菜单中重新勾选“开机自启”。",
+                () => Autostart.GetState() == AutostartState.Moved);
     }
 
     // Runs from click handlers (async void upstream): failures end in a message box, never an unhandled exception.
@@ -440,44 +454,44 @@ internal sealed partial class TrayApp : ApplicationContext
     /// </summary>
     private async Task<(CampusStatus? Status, string? Error)> TryQueryCampusAsync()
     {
+        _campusRefresh.Stop();
         int request = ++_campusRequest;
-        int? index = _hotspot.Active?.Campus.Index;
         try
         {
-            var status = await CampusPortal.ReadAsync(_autoLoginCts.Token, () => index);
+            var status = await _campusRoutes.ReadAsync(_autoLoginCts.Token);
             if (request != _campusRequest || _exiting) return (null, "网络已变化，请重新检测");
             _campusState = CampusState.Detected;
             _campus = status;
             _campusAt = DateTime.Now;
             return (status, null);
         }
-        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        catch (Exception ex)
         {
+            // A failed adapter query must also invalidate the previous campus detection.
+            if (ex is not (HttpRequestException or OperationCanceledException))
+                System.Diagnostics.Trace.TraceWarning("Campus detection failed: {0}", ex.GetType().Name);
             if (request == _campusRequest && !_exiting)
             {
                 _campusState = CampusState.Undetected;
                 _campus = null;
+                _rateAlerter.ResetStreak();
             }
             return (null, ex.Message);
         }
+        finally
+        {
+            // A login or network change may already have scheduled a fresh check.
+            if (!_exiting && request == _campusRequest && !_campusRefresh.Enabled)
+                ScheduleCampusRefresh(_campusSchedule.AfterQuery(_campusState == CampusState.Detected, _campus != null));
+        }
     }
 
-    /// <summary>
-    /// Queries once at startup, silently. When started at logon the network may not be up yet, so a failure
-    /// is retried a couple of times; if nothing works the card simply shows no campus figure.
-    /// </summary>
-    private async Task AutoQueryCampusAsync()
+    private void ScheduleCampusRefresh(TimeSpan delay)
     {
-        foreach (var delay in new[] { TimeSpan.Zero, TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2) })
-        {
-            await Task.Delay(delay);
-            if (_exiting || _campus != null)
-                return;
-            if (_querying || _refreshing || _networkDebounce.Enabled)
-                continue;
-            if ((await TryQueryCampusAsync()).Status != null)
-                return;
-        }
+        if (_exiting || _renderPath != null) return;
+        _campusRefresh.Stop();
+        _campusRefresh.Interval = (int)delay.TotalMilliseconds;
+        _campusRefresh.Start();
     }
 
     /// <summary>
@@ -486,9 +500,10 @@ internal sealed partial class TrayApp : ApplicationContext
     private async Task RefreshCampusSilentlyAsync()
     {
         // Its own flag, so a click during a background query is never swallowed.
-        if (_exiting || _querying || _refreshing)
+        if (_exiting) return;
+        if (_querying || _refreshing)
         {
-            if (!_exiting && _campusState == CampusState.Checking) _networkDebounce.Start();
+            ScheduleCampusRefresh(CampusRefreshSchedule.Settle);
             return;
         }
         _refreshing = true;
@@ -498,17 +513,30 @@ internal sealed partial class TrayApp : ApplicationContext
 
     private bool _refreshing;
 
-    private void InvalidateNetwork() => _ui.Post(_ =>
+    private void InvalidateNetwork()
     {
-        if (_exiting) return;
-        _routes = null;
-        _nextRouteCheck = 0;
-        ++_campusRequest;
-        _campusState = CampusState.Checking;
-        _campus = null;
-        _networkDebounce.Stop();
-        _networkDebounce.Start();
-    }, null);
+        // Stop attributing ETW events immediately, even if UI callbacks are queued.
+        lock (_scopeLock)
+        {
+            _pendingChanges++;
+            if (_engine is MeterEngine admin) admin.SetScope(default);
+        }
+        _ui.Post(_ =>
+        {
+            lock (_scopeLock) _pendingChanges--;
+            if (_exiting) return;
+            _usage.InvalidateNetwork();
+            _routes = null;
+            _systemProxy = false;
+            _nextRouteCheck = 0;
+            ++_campusRequest;
+            _campusState = CampusState.Checking;
+            _campus = null;
+            _rateAlerter.ResetStreak();
+            _campusSchedule.NetworkChanged();
+            ScheduleCampusRefresh(CampusRefreshSchedule.Settle);
+        }, null);
+    }
 
     private void OnNetworkAddressChanged(object? sender, EventArgs e)
     {
@@ -521,8 +549,7 @@ internal sealed partial class TrayApp : ApplicationContext
     {
         InvalidateNetwork();
         ScheduleHotspotCheck();
-        if (e.IsAvailable)
-            _autoLogin.NetworkChanged();
+        _autoLogin.NetworkChanged();
     }
 
     /// <summary>"自动登录校园网" submenu: status, on/off, account. Labels refresh when the menu opens.</summary>
@@ -543,10 +570,11 @@ internal sealed partial class TrayApp : ApplicationContext
             bool on = AppSettings.CampusAutoLogin && _autoLogin.Account != null;
             toggle.Checked = on;
             status.Text = on ? AutoLoginStatusText() : "未开启";
-            root.Text = on && _autoLogin.State is AutoLoginState.WrongCredentials or AutoLoginState.Blocked
+            root.Text = on && _autoLogin.State == AutoLoginState.WrongCredentials
                 ? "自动登录校园网（已停止）" : "自动登录校园网";
-            forget.Enabled = _autoLogin.Account != null || CampusCredentials.Load() != null;
         };
+        root.DropDownOpening += (_, _) =>
+            forget.Enabled = _autoLogin.Account != null || CampusCredentials.Load() != null;
         return root;
     }
 
@@ -554,7 +582,8 @@ internal sealed partial class TrayApp : ApplicationContext
     {
         AutoLoginState.Starting => "正在检查网络…",
         AutoLoginState.Online => _autoLogin.LoggedInVia is { } g ? $"已在线（通过 {g} 登录）" : "已在线",
-        AutoLoginState.NoCampus => "等待连接校园网…",
+        AutoLoginState.NoCampus => _autoLogin.Message ?? "等待连接校园网…",
+        AutoLoginState.Blocked => $"{_autoLogin.Message}，稍后重试",
         AutoLoginState.Retrying => $"登录没成功，稍后重试：{_autoLogin.Message}",
         AutoLoginState.WrongCredentials => $"{_autoLogin.Message}，已停止，请修改账号密码",
         _ => _autoLogin.Message ?? "",
@@ -633,9 +662,13 @@ internal sealed partial class TrayApp : ApplicationContext
         {
             attempt = await _autoLogin.LoginNowAsync(account, _autoLoginCts.Token); // serialized with the auto-login loop
         }
+        catch (OperationCanceledException) when (_exiting)
+        {
+            return;
+        }
         catch (OperationCanceledException)
         {
-            return; // exiting
+            attempt = new LoginAttempt(AttemptResult.NoCampus, Message: "网络或账号已变化，本次登录已取消。请重新检测校园网。");
         }
         catch (Exception ex)
         {
@@ -654,6 +687,8 @@ internal sealed partial class TrayApp : ApplicationContext
         switch (attempt.Result)
         {
             case AttemptResult.AlreadyOnline:
+                if (_autoLogin.State == AutoLoginState.GaveUp) _autoLogin.NetworkChanged();
+                _ = RefreshCampusSilentlyAsync();
                 MessageBox.Show(_form, "已经在线了，不用再登录。", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 break;
             case AttemptResult.LoggedIn:
@@ -665,7 +700,7 @@ internal sealed partial class TrayApp : ApplicationContext
                 MessageBox.Show(_form, "学校系统显示你已经登录了，但还是上不了外网。\n\n可能正处在学校的断网时段，或者账号欠费、流量超限。", title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 break;
             case AttemptResult.NoCampus:
-                MessageBox.Show(_form, "连不上学校的登录网关。\n\n请检查电脑是否已经连上校园网（宿舍网线或校园 Wi-Fi）。", title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(_form, attempt.Message ?? "请检查电脑是否已连上校园网。", title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 break;
             case AttemptResult.WrongCredentials:
                 if (MessageBox.Show(_form, $"{attempt.Message}。现在修改账号密码吗？", title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes
@@ -701,13 +736,13 @@ internal sealed partial class TrayApp : ApplicationContext
         if (state != _lastNotifiedLoginState && state is AutoLoginState.WrongCredentials or AutoLoginState.Blocked)
         {
             _lastNotifiedLoginState = state;
-            Notify("校园网自动登录已停止",
+            Warn(WarningSource.Login, state == AutoLoginState.WrongCredentials ? "校园网自动登录已停止" : "校园网登录受限",
                 state == AutoLoginState.WrongCredentials
                     ? $"{_autoLogin.Message}。请在托盘菜单“自动登录校园网”里修改账号密码。"
                     : $"{_autoLogin.Message}。v6meter 会隔一段时间再试。",
-                ToolTipIcon.Warning);
+                () => _autoLogin.State == state);
         }
-        else if (state == AutoLoginState.Online)
+        else if (state is AutoLoginState.Online or AutoLoginState.Off or AutoLoginState.Starting)
         {
             _lastNotifiedLoginState = state;
         }
@@ -770,8 +805,9 @@ internal sealed partial class TrayApp : ApplicationContext
         text.AppendLine($"账户余额：{status.BalanceYuan:F2} 元");
         text.AppendLine();
         text.AppendLine(Mode == MeterMode.Admin
-            ? $"本次运行（{_since:HH:mm} 起）按本地规则估算：{ByteFormat.Size(_runBytes)}，可能包含其他网络流量。"
-            : $"本次运行（{_since:HH:mm} 起）的 IPv4 下行（估算）：{ByteFormat.Size(_runBytes)}");
+            ? $"本次运行（{_since:HH:mm} 起）校园网计费估算：{ByteFormat.Size(_campusRunBytes)}"
+            : $"本次运行（{_since:HH:mm} 起）校园网 IPv4 下行估算：{ByteFormat.Size(_campusRunBytes)}");
+        text.AppendLine("只统计已确认的校园网时段，未确认的多网流量不计入此估算。");
         text.AppendLine();
         text.Append("提示：" + CampusPortal.HolidayNote);
         MessageBox.Show(_form, text.ToString(), "校园网用量", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -800,20 +836,37 @@ internal sealed partial class TrayApp : ApplicationContext
         // A broken edit keeps the last working config instead of falling back to defaults.
         if (!AppConfig.TryLoad(_configPath, out var cfg, out string? error))
         {
-            Notify("配置文件有误，未生效", error ?? "", ToolTipIcon.Warning);
+            WarnConfig("配置文件有误，未生效", error ?? "");
             return;
         }
+        ApplyConfig(cfg);
+    }
+
+    private void ApplyConfig(AppConfig cfg)
+    {
+        var options = cfg.ToClassifierOptions(out var errors);
         // Deleting the file triggers two reloads (deleted, then the default file written back); notify once.
         if (JsonSerializer.Serialize(cfg, AppConfig.JsonOptions) == JsonSerializer.Serialize(_config, AppConfig.JsonOptions))
+        {
+            // A repaired file may match the active settings. A duplicate watcher event for
+            // an invalid entry, however, must not discard its pending fullscreen warning.
+            if (errors.Count == 0) _configRevision++;
             return;
-        var options = cfg.ToClassifierOptions(out var errors);
+        }
+        _configRevision++;
+        bool restart = cfg.PortableMode != _config.PortableMode;
+        if (cfg.AlertThresholdMbPerSec != _config.AlertThresholdMbPerSec ||
+            cfg.AlertSustainSeconds != _config.AlertSustainSeconds || cfg.Nat64IsBilled != _config.Nat64IsBilled)
+            _rateAlerter.ResetStreak();
         _config = cfg;
         _engine.UpdateOptions(options);
         _rateAlerter.ThresholdMiBPerSec = cfg.AlertThresholdMbPerSec;
         _rateAlerter.SustainSeconds = cfg.AlertSustainSeconds;
         _rateAlerter.Cooldown = TimeSpan.FromMinutes(cfg.AlertCooldownMinutes);
-        Notify(errors.Count > 0 ? "配置已重新加载（部分条目有误）" : "配置已重新加载", errors.Count > 0 ? string.Join("\n", errors) : "新的设置已生效。",
-            errors.Count > 0 ? ToolTipIcon.Warning : ToolTipIcon.Info);
+        if (errors.Count > 0)
+            WarnConfig("配置已重新加载（部分条目有误）", string.Join("\n", errors));
+        else
+            Notify("配置已重新加载", restart ? "便携模式将在下次启动时切换，其他设置已生效。" : "新的设置已生效。", ToolTipIcon.Info);
     }
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
@@ -830,10 +883,32 @@ internal sealed partial class TrayApp : ApplicationContext
     // NotifyIcon has one notification slot, so a click always belongs to the last one shown.
     private bool _lastNotifyWasRateAlert;
 
+    private bool NotificationsMuted => _warnings.Muted(_quiet, Environment.TickCount64);
+
+    private void WarnConfig(string title, string text)
+    {
+        int revision = _configRevision;
+        Warn(WarningSource.Config, title, text, () => revision == _configRevision);
+    }
+
+    private void Warn(WarningSource source, string title, string text, Func<bool> stillApplies)
+    {
+        _warnings.Set(source, title, text, stillApplies);
+        ShowPendingWarning();
+    }
+
+    private void ShowPendingWarning()
+    {
+        if (!_exiting && _warnings.Take(_quiet, Environment.TickCount64) is { } warning)
+            Notify(warning.Title, warning.Text, ToolTipIcon.Warning);
+    }
+
     private void Notify(string title, string text, ToolTipIcon icon, bool rateAlert = false)
     {
+        if (NotificationsMuted || _exiting) return;
         _lastNotifyWasRateAlert = rateAlert;
         _tray.ShowBalloonTip(5000, title, string.IsNullOrEmpty(text) ? " " : text, icon);
+        _warnings.Shown(Environment.TickCount64);
     }
 
     private async void Exit()
@@ -841,14 +916,15 @@ internal sealed partial class TrayApp : ApplicationContext
         if (_exiting)
             return;
         _exiting = true;
+        AppSettings.PreferenceError -= OnPreferenceError;
+        var lastSave = FlushUsageAsync();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         _autoLoginCts.Cancel();
         await ShutdownHotspotAsync();
-        _campusNet.Dispose();
+        await lastSave;
         _campusRefresh.Dispose();
-        _networkDebounce.Dispose();
         _configWatcher?.Dispose();
         _engine.Dispose();
         _widget?.Dispose();

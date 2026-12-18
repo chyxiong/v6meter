@@ -60,7 +60,7 @@ public static class InterfaceMapBuilder
                     if (mo["InterfaceGuid"] is string guid && mo["ConnectorPresent"] is bool present)
                         result[guid] = present;
         }
-        catch (Exception ex) when (ex is ManagementException or System.Runtime.InteropServices.COMException)
+        catch (Exception ex) when (ex is ManagementException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
         {
             System.Diagnostics.Trace.TraceError($"v6meter MSFT_NetAdapter query failed: {ex}");
             return null;

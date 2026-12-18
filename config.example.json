@@ -6,5 +6,9 @@
   "billing_counts_upload": false,
   "alert_threshold_mb_per_sec": 5.0,
   "alert_sustain_seconds": 30,
-  "alert_cooldown_minutes": 5
+  "alert_cooldown_minutes": 5,
+  "widget_layout": "protocols",
+  "game_mode": true,
+  "hotspot_budget_mb": 0,
+  "portable_mode": false
 }

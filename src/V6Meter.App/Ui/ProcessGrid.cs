@@ -6,6 +6,8 @@ internal sealed class ProcessGrid : DataGridView
     public const string ShareColumn = "share";
     public const string V4RateColumn = "v4rate";
     public const string V6RateColumn = "v6rate";
+    public const string DownColumn = "down";
+    public const string UpColumn = "up";
 
     public ProcessGrid()
     {
@@ -83,6 +85,10 @@ internal sealed class ProcessGrid : DataGridView
         string prop = ((DataGridViewTextBoxColumn)Columns[e.ColumnIndex]).DataPropertyName;
         switch (prop, e.Value)
         {
+            case (DownColumn or UpColumn, long v):
+                e.Value = V6Meter.Core.Formatting.ByteFormat.Rate(v);
+                e.FormattingApplied = true;
+                break;
             case (V4RateColumn or V6RateColumn, long v):
                 e.Value = v == 0 ? "" : V6Meter.Core.Formatting.ByteFormat.Rate(v);
                 // Active rates in the line's accent color.

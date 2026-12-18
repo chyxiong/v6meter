@@ -1,16 +1,70 @@
 using Microsoft.Win32;
+using System.Text.Json;
+using V6Meter.Core.Config;
 
 namespace V6Meter.App;
 
-/// <summary>Per-user UI preferences in HKCU (writable in both user and admin mode, unlike the exe folder).</summary>
+/// <summary>Portable UI preferences are separate from per-Windows-user login and network actions.</summary>
 internal static class AppSettings
 {
     private const string KeyPath = @"Software\v6meter";
 
+    private sealed record Preferences(bool ShowTaskbarWidget = true, DateTime AlertsSnoozedUntil = default);
+    private static Preferences? _portable;
+    private static bool _unreadable;
+    private static string PreferencePath => Path.Combine(DataDirectory, "v6meter.preferences.json");
+    public static string DataDirectory => _portable != null ? AppContext.BaseDirectory
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "v6meter");
+
+    public static string? PreferenceWarning { get; private set; }
+    public static event Action<string>? PreferenceError;
+
+    // Resolve at startup. Do not mix counters from different storage locations during a session.
+    public static void Initialize(bool portable)
+    {
+        _portable = null;
+        _unreadable = false;
+        PreferenceWarning = null;
+        if (!portable) return;
+        _portable = new();
+        try
+        {
+            if (File.Exists(PreferencePath))
+                _portable = JsonSerializer.Deserialize<Preferences>(File.ReadAllText(PreferencePath), AppConfig.JsonOptions)
+                    ?? throw new JsonException();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            _unreadable = true;
+            PreferenceWarning = "无法读取 v6meter.preferences.json，已保留文件。本次使用默认显示偏好。";
+        }
+    }
+
+    private static void SavePreferences(Preferences value)
+    {
+        _portable = value;
+        if (_unreadable) return;
+        try
+        {
+            AtomicJsonFile.Write(PreferencePath, value, overwrite: true);
+            PreferenceWarning = null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (PreferenceWarning != null) return;
+            PreferenceWarning = "无法写入 v6meter.preferences.json，请检查程序目录的写入权限。新偏好仅在本次运行生效。";
+            PreferenceError?.Invoke(PreferenceWarning);
+        }
+    }
+
     public static bool ShowTaskbarWidget
     {
-        get => Get(nameof(ShowTaskbarWidget), 1) != 0;
-        set => Set(nameof(ShowTaskbarWidget), value ? 1 : 0);
+        get => _portable?.ShowTaskbarWidget ?? (Get(nameof(ShowTaskbarWidget), 1) != 0);
+        set
+        {
+            if (_portable != null) SavePreferences(_portable with { ShowTaskbarWidget = value });
+            else Set(nameof(ShowTaskbarWidget), value ? 1 : 0);
+        }
     }
 
     /// <summary>Auto-login to the campus network (the account itself is in Credential Manager). Off by default.</summary>
@@ -47,12 +101,18 @@ internal static class AppSettings
     {
         get
         {
+            if (_portable != null) return _portable.AlertsSnoozedUntil;
             using var key = Registry.CurrentUser.OpenSubKey(KeyPath);
             return key?.GetValue(nameof(AlertsSnoozedUntil)) is string s
                 && DateTime.TryParse(s, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var t) ? t : default;
         }
         set
         {
+            if (_portable != null)
+            {
+                SavePreferences(_portable with { AlertsSnoozedUntil = value });
+                return;
+            }
             using var key = Registry.CurrentUser.CreateSubKey(KeyPath);
             key.SetValue(nameof(AlertsSnoozedUntil), value.ToString("s", System.Globalization.CultureInfo.InvariantCulture), RegistryValueKind.String);
         }

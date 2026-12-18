@@ -82,12 +82,8 @@ internal class Card : Panel
 }
 
 /// <summary>IPv4 / IPv6 tile: big download rate, upload rate and a 60-second download sparkline.</summary>
-internal sealed class RateCard : Card
+internal sealed class RateCard(RateHistory history) : Card
 {
-    private const int HistoryLength = 60;
-    private readonly long[] _history = new long[HistoryLength];
-    private int _head;
-    private long _down, _up, _historyMax;
     private readonly Font _title = new(Theme.UiFamily, 10f, FontStyle.Bold);
     private readonly Font _tag = new(Theme.UiFamily, 8.5f);
     private readonly Font _big = new(Theme.NumberFamily, 26f, FontStyle.Bold);
@@ -101,17 +97,9 @@ internal sealed class RateCard : Card
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public required Func<Palette, Color> Accent { get; init; }
 
-    public void Push(long down, long up)
+    public void RefreshRates()
     {
-        // Idle and flat: nothing visible would change, skip the repaint.
-        bool unchanged = down == 0 && up == 0 && _down == 0 && _up == 0 && _historyMax == 0;
-        _down = down;
-        _up = up;
-        _history[_head] = down;
-        _head = (_head + 1) % HistoryLength;
-        _historyMax = _history.Max();
-        if (!unchanged)
-            Invalidate();
+        if (history.Changed) Invalidate();
     }
 
     protected override void PaintContent(Graphics g, Palette p, Rectangle c)
@@ -126,7 +114,7 @@ internal sealed class RateCard : Card
         TextRenderer.DrawText(g, Title, _title, new Rectangle(c.X + dot + S(8), c.Y, titleSize.Width, titleH), p.Text, Draw.Left);
         var tagSize = TextRenderer.MeasureText(g, Badge, _tag, Size.Empty, TextFormatFlags.NoPadding);
         var tagRect = new Rectangle(c.X + dot + S(8) + titleSize.Width + S(8), c.Y + (titleH - tagSize.Height - S(4)) / 2, tagSize.Width + S(12), tagSize.Height + S(4));
-        string upText = "↑ " + V6Meter.Core.Formatting.ByteFormat.Rate(_up);
+        string upText = "↑ " + V6Meter.Core.Formatting.ByteFormat.Rate(history.Up);
         if (tagRect.Right + S(6) + TextRenderer.MeasureText(g, upText, _small, Size.Empty, TextFormatFlags.NoPadding).Width <= c.Right)
         {
             Draw.FillRounded(g, Color.FromArgb(p.IsDark ? 60 : 30, accent), tagRect, tagRect.Height / 2f);
@@ -134,7 +122,7 @@ internal sealed class RateCard : Card
         }
 
         // Big download rate with arrow and unit.
-        var (num, unit) = Draw.Split(V6Meter.Core.Formatting.ByteFormat.Rate(_down));
+        var (num, unit) = Draw.Split(V6Meter.Core.Formatting.ByteFormat.Rate(history.Down));
         int y = c.Y + titleH + S(6);
         var arrow = "↓ ";
         var arrowSize = TextRenderer.MeasureText(g, arrow, _unit, Size.Empty, TextFormatFlags.NoPadding);
@@ -156,12 +144,12 @@ internal sealed class RateCard : Card
 
     private void PaintSparkline(Graphics g, RectangleF r, Color accent)
     {
-        long max = Math.Max(64 * 1024, _historyMax);
-        var pts = new PointF[HistoryLength];
-        for (int i = 0; i < HistoryLength; i++)
+        long max = Math.Max(64 * 1024, history.Peak);
+        var pts = new PointF[RateHistory.Length];
+        for (int i = 0; i < pts.Length; i++)
         {
-            long v = _history[(_head + i) % HistoryLength];
-            pts[i] = new PointF(r.X + r.Width * i / (HistoryLength - 1), r.Bottom - (float)(r.Height * v / (double)max));
+            long v = history[i];
+            pts[i] = new PointF(r.X + r.Width * i / (pts.Length - 1), r.Bottom - (float)(r.Height * v / (double)max));
         }
         using var area = new GraphicsPath();
         area.AddLine(r.X, r.Bottom, pts[0].X, pts[0].Y);
@@ -184,42 +172,31 @@ internal sealed class RateCard : Card
     }
 }
 
-/// <summary>User-mode placeholder for the process table: what is missing and how to get it.</summary>
-internal sealed class InfoCard : Card
+/// <summary>Keyboard and accessibility behavior come from grouped radio buttons.</summary>
+internal sealed class TrafficTab : RadioButton
 {
-    private readonly Font _title = new(Theme.UiFamily, 12f, FontStyle.Bold);
-    private readonly Font _body = new(Theme.UiFamily, 9.5f);
-
-    public FlatButton Button { get; } = new() { Text = "以管理员身份运行" };
-
-    public InfoCard() => Controls.Add(Button);
-
-    protected override void OnLayout(LayoutEventArgs e)
+    public TrafficTab()
     {
-        base.OnLayout(e);
-        Button.Size = Button.GetPreferredSize(Size.Empty);
-        int y = Padding.Top + _title.Height + S(12) + _body.Height * 2 + S(16);
-        Button.Location = new Point(Padding.Left, Math.Min(y, Height - Button.Height - S(10)));
+        Appearance = Appearance.Button;
+        FlatStyle = FlatStyle.Flat;
+        Cursor = Cursors.Hand;
+        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
     }
 
-    protected override void PaintContent(Graphics g, Palette p, Rectangle c)
+    protected override void OnPaint(PaintEventArgs e)
     {
-        TextRenderer.DrawText(g, "普通模式", _title, new Point(c.X, c.Y), p.Text, TextFormatFlags.NoPadding);
-        const string body =
-            "IPv4 和 IPv6 速率按数据包比例估算，包含所有物理网卡。\n" +
-            "以管理员身份运行后，可查看各应用的下载量，并在分流时单独统计热点流量。";
-        int y = c.Y + _title.Height + S(12);
-        TextRenderer.DrawText(g, body, _body, new Rectangle(c.X, y, c.Width, Math.Max(0, Button.Top - y - S(4))), p.TextSecondary,
-            TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing)
+        var g = e.Graphics;
+        var p = Theme.Current;
+        g.Clear(p.Card);
+        if (Checked)
         {
-            _title.Dispose(); _body.Dispose();
+            int pad = LogicalToDeviceUnits(19), line = LogicalToDeviceUnits(3);
+            Draw.FillRounded(g, p.V6, new RectangleF(pad, Height - line, Width - 2 * pad, line), line / 2f);
         }
-        base.Dispose(disposing);
+        TextRenderer.DrawText(g, Text, Font, ClientRectangle, Checked ? p.Text : p.TextSecondary,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        if (Focused && ShowFocusCues)
+            ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -3, -3), p.Text, p.Card);
     }
 }
 
@@ -264,10 +241,13 @@ internal sealed class FlatButton : Button
 /// <summary>Rounded hint banner; hides itself when empty.</summary>
 internal sealed class Banner : Control
 {
+    private readonly ToolTip _tip = new();
+
     public Banner()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         Font = new Font(Theme.UiFamily, 9f);
+        AutoSize = true;
         Visible = false;
     }
 
@@ -278,8 +258,19 @@ internal sealed class Banner : Control
             return;
         Text = text;
         Visible = lines.Count > 0;
-        Height = TextRenderer.MeasureText(text.Length == 0 ? " " : text, Font).Height + LogicalToDeviceUnits(16);
+        _tip.SetToolTip(this, text);
+        Parent?.PerformLayout(this, nameof(Text));
         Invalidate();
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        if (Text.Length == 0) return Size.Empty;
+        int width = proposedSize.Width > 1 ? proposedSize.Width : Parent?.DisplayRectangle.Width ?? Width;
+        width = Math.Max(1, width - LogicalToDeviceUnits(40));
+        int required = TextRenderer.MeasureText(Text, Font, new Size(width, 0),
+            TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak).Height;
+        return new Size(0, Math.Min(required, Font.Height * 2) + LogicalToDeviceUnits(16));
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -291,8 +282,14 @@ internal sealed class Banner : Control
         Draw.FillRounded(g, p.WarningBack, new RectangleF(0, 0, Width - 1, Height - 1), LogicalToDeviceUnits(8));
         int pad = LogicalToDeviceUnits(12);
         TextRenderer.DrawText(g, "ⓘ", Font, new Rectangle(pad, 0, pad * 2, Height), p.Warning, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-        TextRenderer.DrawText(g, Text, Font, new Rectangle(pad * 2 + LogicalToDeviceUnits(4), 0, Width - pad * 3, Height), p.Text,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.WordBreak);
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(pad * 2 + LogicalToDeviceUnits(4), 0, Width - LogicalToDeviceUnits(40), Height), p.Text,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _tip.Dispose();
+        base.Dispose(disposing);
     }
 }
 

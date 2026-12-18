@@ -19,6 +19,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\V6Meter.Core\V6Meter.Core.csproj" />
+    <!-- Exercise the UI's actual network decisions and history without creating Windows Forms. -->
+    <Compile Include="../../src/V6Meter.App/Ui/NetworkView.cs" Link="Ui/NetworkView.cs" />
+    <Compile Include="../../src/V6Meter.App/Ui/RateHistory.cs" Link="Ui/RateHistory.cs" />
+    <Compile Include="../../src/V6Meter.App/Ui/TaskbarReadout.cs" Link="Ui/TaskbarReadout.cs" />
   </ItemGroup>
 
 </Project>

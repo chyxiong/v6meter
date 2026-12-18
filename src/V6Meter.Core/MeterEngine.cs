@@ -9,7 +9,10 @@ using V6Meter.Core.Processes;
 namespace V6Meter.Core;
 
 /// <summary>Immutable copy of one process's counters.</summary>
-public sealed record ProcessRow(ProcessIdentity Identity, TrafficCounters LastSecond, TrafficCounters Total);
+public sealed record ProcessRow(ProcessIdentity Identity, TrafficCounters LastSecond, TrafficCounters Total)
+{
+    internal TrafficCounters? CampusSecond { get; init; }
+}
 
 /// <summary>Admin: ETW, per-process, classified. User: no admin, NIC totals split by an estimate, no processes.</summary>
 public enum MeterMode { Admin, User }
@@ -37,7 +40,17 @@ public sealed record MeterSnapshot(
     long EventsTotal,
     InterfaceMap Interfaces,
     MeterMode Mode = MeterMode.Admin,
-    bool CollectorDown = false);
+    bool CollectorDown = false)
+{
+    // The second being displayed may differ from the UI delivery time (ETW catch-up).
+    // Synthetic snapshots without an engine clock use the supplied wall time.
+    internal long? SampleSecond { get; init; }
+    internal TrafficCounters? CampusTotal { get; init; }
+    internal TrafficCounters? CampusSecond { get; init; }
+    internal TrafficCounters? OrdinaryTotal { get; init; }
+    internal long Second => SampleSecond ?? Time.Ticks / TimeSpan.TicksPerSecond;
+    public IReadOnlyList<AdapterRate> Adapters { get; init; } = [];
+}
 
 /// <summary>
 /// Owns the ETW session and the once-per-second pipeline: close the second whose events have all arrived
@@ -53,6 +66,7 @@ public sealed class MeterEngine : IMeterEngine
     private readonly ProcessResolver _resolver = new();
     private readonly Aggregator _aggregator;
     private readonly Reconciler _reconciler = new();
+    private readonly AdapterSampler _adapters = new();
     private readonly CancellationTokenSource _cts = new();
     private KernelNetworkSession? _session;
     private InterfaceMap _map = InterfaceMap.Empty;
@@ -90,8 +104,10 @@ public sealed class MeterEngine : IMeterEngine
     internal void SetHotspot(Hotspot.HotspotLink? target, bool recovering) =>
         _flows.SetHotspot(target, recovering);
 
+    internal void SetScope(UsageScope scope) => _flows.SetScope(scope);
+
     /// <summary>Call after resume from sleep: rebuilds the interface map on the next tick.</summary>
-    public void NotifyResumed() => _addressesChanged = true;
+    public void NotifyResumed() => MarkAddressChange();
 
     /// <summary>Starts ETW collection. Throws <see cref="UnauthorizedAccessException"/> without admin rights.</summary>
     public void Start()
@@ -137,11 +153,19 @@ public sealed class MeterEngine : IMeterEngine
     /// <summary>True while no ETW session is collecting (stopped externally and not yet recreated).</summary>
     private bool CollectorDown => _session is null or { HasStopped: true };
 
-    private void OnAddressChanged(object? sender, EventArgs e) => _addressesChanged = true;
+    private void OnAddressChanged(object? sender, EventArgs e) => MarkAddressChange();
+
+    private void MarkAddressChange(bool resetRates = true)
+    {
+        if (resetRates) _adapters.Invalidate();
+        _flows.MarkInterfacesChanged();
+        _addressesChanged = true;
+    }
 
     private void RebuildMap()
     {
         _map = InterfaceMapBuilder.Build();
+        _flows.SetInterfaces(_map);
         _lastRebuild = DateTime.UtcNow;
     }
 
@@ -181,15 +205,17 @@ public sealed class MeterEngine : IMeterEngine
         if (_addressesChanged || (_map.Degraded && DateTime.UtcNow - _lastRebuild > UnknownRebuildInterval))
         {
             _addressesChanged = false;
-            RebuildMap();
+            try { RebuildMap(); }
+            catch
+            {
+                _addressesChanged = true; // do not strand a pending map after a transient enumeration failure
+                throw;
+            }
         }
 
         var map = _map;
         long now = FlowAccumulator.CurrentSecond;
-        var nicsNow = new Dictionary<int, NicCounters>();
-        foreach (var nic in map.AddressedPhysical)
-            if (IfCounters.TryRead(nic.Index, out var inOct, out var outOct))
-                nicsNow[nic.Index] = new NicCounters(inOct, outOct);
+        var rates = _adapters.Capture(map, out var nicsNow);
         _nicAtSecondStart[now] = nicsNow;
 
         // Close every second whose events have had time to arrive, in order.
@@ -219,7 +245,7 @@ public sealed class MeterEngine : IMeterEngine
 
             // Unknown local addresses usually mean a new IPv6 temporary address the event missed.
             if (second.FlowsWithUnknownLocal > 0 && DateTime.UtcNow - _lastRebuild > UnknownRebuildInterval)
-                _addressesChanged = true;
+                MarkAddressChange(resetRates: false);
         }
         foreach (var old in _nicAtSecondStart.Keys.Where(k => k <= target).ToList())
             _nicAtSecondStart.Remove(old);
@@ -236,13 +262,21 @@ public sealed class MeterEngine : IMeterEngine
             DateTime.Now,
             second.Traffic,
             _aggregator.Total.Clone(),
-            _aggregator.Processes.Select(p => new ProcessRow(p.Identity, p.LastSecond.Clone(), p.Total.Clone())).ToList(),
+            _aggregator.Processes.Select(p => new ProcessRow(p.Identity, p.LastSecond.Clone(), p.Total.Clone())
+                { CampusSecond = p.CampusSecond?.Clone() }).ToList(),
             rec,
             _reconciler.Total,
             lost,
             _flows.TotalEvents,
             map,
-            CollectorDown: CollectorDown));
+            CollectorDown: CollectorDown)
+        {
+            SampleSecond = target,
+            Adapters = rates,
+            CampusTotal = _aggregator.CampusTotal.Clone(),
+            CampusSecond = second.Campus,
+            OrdinaryTotal = _aggregator.OrdinaryTotal.Clone(),
+        });
     }
 
     public void Dispose()

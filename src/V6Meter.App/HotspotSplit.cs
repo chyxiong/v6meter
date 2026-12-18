@@ -8,6 +8,7 @@ internal sealed partial class TrayApp
     private readonly WindowsHotspotNetwork _hotspotNetwork = new();
     private readonly HotspotController _hotspot;
     private readonly SemaphoreSlim _hotspotGate = new(1, 1);
+    private readonly HotspotIntent _hotspotIntent = new();
     private readonly System.Windows.Forms.Timer _hotspotDebounce = new() { Interval = 2500 };
     private readonly System.Windows.Forms.Timer _hotspotWatchdog = new() { Interval = 30_000 };
     private CancellationTokenSource? _hotspotAttempt;
@@ -65,9 +66,16 @@ internal sealed partial class TrayApp
         return decision;
     }
 
+    private void WarnHotspot()
+    {
+        _warnings.SetHotspot(() => (_hotspotError, _hotspotWarning));
+        ShowPendingWarning();
+    }
+
     private async Task UpdateHotspotAsync(HotspotAction action = HotspotAction.Check)
     {
         if (_exiting || _renderPath != null || !IsElevated) return;
+        int version = _hotspotIntent.Begin(action);
         if (action != HotspotAction.Check)
         {
             _hotspotRecovery.Cancel();
@@ -76,10 +84,10 @@ internal sealed partial class TrayApp
         await _hotspotGate.WaitAsync();
         try
         {
-            if (_exiting) return;
+            if (_exiting || !_hotspotIntent.IsCurrent(version)) return;
             var before = _hotspot.Active;
             bool automatic = AppSettings.HotspotSplitEnabled;
-            bool enabled = CanSplit && action.ShouldApply(automatic, before != null);
+            bool enabled = CanSplit && action.ShouldApply(automatic, before != null && _hotspotIntent.Requested);
             string target = AppSettings.HotspotAdapterId;
             using var attempt = new CancellationTokenSource();
             _hotspotAttempt = attempt;
@@ -92,7 +100,7 @@ internal sealed partial class TrayApp
                     await _hotspot.EvaluateAsync(enabled, target, attempt.Token,
                         allowMissingTarget: action == HotspotAction.Check,
                         automatic: automatic && action == HotspotAction.Check);
-                    if (_hotspot.Active is { } split && (before != split || action == HotspotAction.Apply))
+                    if (_hotspot.Active is { } split && (before?.SameConnection(split) != true || action == HotspotAction.Apply))
                         activeMessage = HotspotCommands.WithProxyReminder(
                             $"公网 IPv4 → {split.Target.Name}，IPv6 → {split.Campus.Name}。", _hotspotNetwork);
                     return _hotspot.CheckAfterStop(target, explicitStop: action == HotspotAction.Stop);
@@ -107,7 +115,7 @@ internal sealed partial class TrayApp
                 else if (_hotspotWarning is { } warning)
                 {
                     if (report || warning != previousWarning || action == HotspotAction.Stop)
-                        Notify(warning.Title, warning.Message, ToolTipIcon.Warning);
+                        WarnHotspot();
                 }
                 else if (_hotspot.Active == null && (report || before != null || action == HotspotAction.Stop))
                     Notify("热点分流已停止", automatic && enabled
@@ -119,15 +127,14 @@ internal sealed partial class TrayApp
             {
                 // A failed reapply (for example, loss of campus Wi-Fi) can leave the phone as the only exit.
                 _hotspotWarning = await Task.Run(() => _hotspot.CheckAfterStop(target));
-                if (_exiting) return;
+                if (_exiting || !_hotspotIntent.IsCurrent(version)) return;
                 var recovery = CheckRecovery(ex);
                 if (recovery == RecoveryDecision.Retry) return;
                 bool repeated = _hotspotError == ex.Message && _hotspotWarning == previousWarning;
                 if (action.ShouldNotifyFailure(ex, before != null, _hotspotWarning != null, repeated, recovery))
                 {
                     _hotspotError = ex.Message;
-                    Notify("热点分流未生效", _hotspotWarning == null ? ex.Message
-                        : $"{_hotspotWarning.Message}\n{ex.Message}", ToolTipIcon.Warning);
+                    WarnHotspot();
                 }
                 else if (!repeated)
                     _hotspotError = null;
@@ -135,6 +142,7 @@ internal sealed partial class TrayApp
         }
         finally
         {
+            _hotspotIntent.Complete(version, _hotspot.Active != null);
             _hotspotAttempt = null;
             _hotspotGate.Release();
         }
@@ -186,7 +194,7 @@ internal sealed partial class TrayApp
                     item.Click += async (_, _) =>
                     {
                         AppSettings.HotspotAdapterId = link.Id;
-                        if (AppSettings.HotspotSplitEnabled || _hotspot.Active != null || _hotspotAttempt != null)
+                        if (AppSettings.HotspotSplitEnabled || _hotspotIntent.Requested)
                             await UpdateHotspotAsync(HotspotAction.Apply);
                     };
                     targets.DropDownItems.Add(item);

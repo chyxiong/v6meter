@@ -6,7 +6,8 @@ namespace V6Meter.Core.Interfaces;
 /// <summary>Immutable snapshot: local unicast address → interface. Rebuilt on address changes.</summary>
 public sealed class InterfaceMap
 {
-    private readonly Dictionary<IPAddress, InterfaceInfo> _byAddress;
+    // A null value means the address is local but belongs to several adapters.
+    private readonly Dictionary<IPAddress, InterfaceInfo?> _byAddress;
 
     /// <param name="degraded">The adapter query failed and some kinds were guessed; callers should rebuild soon.</param>
     public InterfaceMap(IEnumerable<(InterfaceInfo Info, IEnumerable<IPAddress> Addresses)> adapters, bool degraded = false)
@@ -14,16 +15,25 @@ public sealed class InterfaceMap
         Degraded = degraded;
         _byAddress = new();
         var list = new List<InterfaceInfo>();
+        var physical = new List<InterfaceInfo>();
         foreach (var (info, addrs) in adapters)
         {
             list.Add(info);
+            bool addressed = false;
             foreach (var a in addrs)
-                _byAddress.TryAdd(IpRanges.Normalize(a), info);
+            {
+                addressed = true;
+                var address = IpRanges.Normalize(a);
+                if (!_byAddress.TryAdd(address, info) && _byAddress[address] != info)
+                    _byAddress[address] = null;
+            }
+            // A physical adapter bound to a virtual switch can lack addresses, but two
+            // physical uplinks sharing one IP still have separate byte counters.
+            if (addressed && info.Kind == InterfaceKind.Physical)
+                physical.Add(info);
         }
         Interfaces = list;
-        // Physical adapters with no address are bound to a virtual switch; their traffic is
-        // already counted on the host vNIC, so they are excluded from reconciliation.
-        AddressedPhysical = list.Where(i => i.Kind == InterfaceKind.Physical && _byAddress.ContainsValue(i)).ToList();
+        AddressedPhysical = physical;
     }
 
     public static InterfaceMap Empty { get; } = new([]);
@@ -33,8 +43,13 @@ public sealed class InterfaceMap
     public bool Degraded { get; }
     public bool HasHyperVExternal => Interfaces.Any(i => i.IsHyperVExternal);
 
+    // False means absent. True with a null owner means the interface is ambiguous.
+    internal bool TryFindLocal(IPAddress addr, out InterfaceInfo? owner) =>
+        _byAddress.TryGetValue(IpRanges.Normalize(addr), out owner);
+
+    /// <summary>The unique owner, or null if unknown or shared by multiple adapters.</summary>
     public InterfaceInfo? Find(IPAddress localAddr) =>
-        _byAddress.TryGetValue(IpRanges.Normalize(localAddr), out var i) ? i : null;
+        TryFindLocal(localAddr, out var i) ? i : null;
 
     public bool IsLocal(IPAddress addr) => _byAddress.ContainsKey(IpRanges.Normalize(addr));
 }

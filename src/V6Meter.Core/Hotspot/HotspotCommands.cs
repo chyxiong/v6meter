@@ -5,6 +5,31 @@ namespace V6Meter.Core.Hotspot;
 
 internal enum HotspotAction { Check, Apply, Stop }
 
+// Owned by the tray thread. An in-flight check may just be looking for a post-stop
+// warning. Only an explicit request or a previously successful split permits a switch.
+internal sealed class HotspotIntent
+{
+    private int _version;
+    public bool Requested { get; private set; }
+
+    public int Begin(HotspotAction action)
+    {
+        if (action != HotspotAction.Check)
+        {
+            Requested = action == HotspotAction.Apply;
+            ++_version;
+        }
+        return _version;
+    }
+
+    public bool IsCurrent(int version) => version == _version;
+
+    public void Complete(int version, bool active)
+    {
+        if (IsCurrent(version)) Requested = active;
+    }
+}
+
 internal static class HotspotCommands
 {
     public static string WithProxyReminder(string message, IHotspotNetwork network)

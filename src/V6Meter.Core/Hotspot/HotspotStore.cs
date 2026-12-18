@@ -11,6 +11,9 @@ internal sealed class HotspotStore : IHotspotStore
 {
     private const string Key = @"Software\v6meter";
     private const string Name = "HotspotSplitState";
+    // Missing value-type fields (in particular Applied and Before.Automatic) must
+    // not silently default to zero or false and make a rollback look successful.
+    private static readonly JsonSerializerOptions RestoreOptions = new() { RespectRequiredConstructorParameters = true };
 
     public RestorePlan? Load()
     {
@@ -31,16 +34,25 @@ internal sealed class HotspotStore : IHotspotStore
 
     internal static RestorePlan Decode(string json)
     {
+        try { return ReadPlan(json); }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            throw new InvalidDataException("热点还原记录不完整，已保留原始记录。", ex);
+        }
+    }
+
+    private static RestorePlan ReadPlan(string json)
+    {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         var plan = root.TryGetProperty("Originals", out var originals)
             ? FromLegacy(root, originals)
-            : root.Deserialize<RestorePlan>();
-        static bool InvalidRoute(CampusRoute r) =>
-            !Guid.TryParse(r.Id, out _) || !HotspotController.CampusNetworks.Contains(r.Network)
+            : root.Deserialize<RestorePlan>(RestoreOptions);
+        static bool InvalidRoute(CampusRoute? r) =>
+            r == null || !Guid.TryParse(r.Id, out _) || !HotspotController.CampusNetworks.Contains(r.Network)
             || !IPAddress.TryParse(r.Gateway, out var ip) || ip.AddressFamily != AddressFamily.InterNetwork;
         if (plan?.Metrics == null || plan.Routes == null ||
-            plan.Metrics.Any(m => !Guid.TryParse(m.Id, out _) || m.Before == null ||
+            plan.Metrics.Any(m => m == null || !Guid.TryParse(m.Id, out _) || m.Before == null || m.Applied == 0 ||
                 m.Family is not (AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)) ||
             plan.Routes.Any(InvalidRoute) || (plan.PendingRoute is { } pending && InvalidRoute(pending)))
             throw new InvalidDataException("热点还原记录不完整，已保留原始记录。");

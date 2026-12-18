@@ -484,6 +484,11 @@ $RECYCLE.BIN/
 # Release output (build/publish.ps1)
 dist/
 
+# Local preferences and daily counters in portable mode
+v6meter.today.json
+v6meter.preferences.json
+v6meter.*.json.*.tmp
+
 # Kept local only: AI working notes and development test records
 CLAUDE.md
 docs/testing/

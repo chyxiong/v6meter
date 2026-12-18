@@ -5,6 +5,7 @@ using V6Meter.Core.Campus;
 using V6Meter.Core.Config;
 using V6Meter.Core.Etw;
 using V6Meter.Core.Formatting;
+using V6Meter.Core.Interfaces;
 using V6Meter.Core.Model;
 using V6Meter.Core.Processes;
 
@@ -55,6 +56,104 @@ public class RateAlerterTests
     private static readonly DateTime T0 = new(2026, 10, 10, 12, 0, 0);
     private const long Above = 2 * 1048576, Below = 1048576 / 2;
     private static readonly (string, string)? Baidu = ("baidu", "百度网盘"), Quark = ("quark", "夸克");
+
+    [Fact]
+    public void GapMustBreakSustainedRate()
+    {
+        var a = new RateAlerter(1, 3, TimeSpan.Zero);
+        Assert.Null(a.Update(T0, Above, Baidu));
+        Assert.Null(a.Update(T0.AddSeconds(1), Above, Baidu));
+        Assert.Null(a.Update(T0.AddSeconds(20), Above, Baidu));
+        Assert.Null(a.Update(T0.AddSeconds(21), Above, Baidu));
+        Assert.NotNull(a.Update(T0.AddSeconds(22), Above, Baidu));
+    }
+
+    [Theory]
+    [InlineData(MeterMode.Admin)]
+    [InlineData(MeterMode.User)]
+    public void EngineSecondsDetermineStreakEvenWhenUiTimeIsUnchanged(MeterMode mode)
+    {
+        var a = new RateAlerter(1, 3, TimeSpan.Zero);
+        var snap = Download(mode);
+        var config = new AppConfig();
+        RateAlert? Tick(long s) => a.Update(snap with { SampleSecond = s }, config, true);
+        Assert.Null(Tick(1));
+        Assert.Null(Tick(2));
+        Assert.Null(Tick(10));
+        Assert.Null(Tick(10));
+        Assert.Null(Tick(11));
+        Assert.NotNull(Tick(12));
+    }
+
+    private static MeterSnapshot Download(MeterMode mode, TrafficCategory category = TrafficCategory.V4Billed)
+    {
+        var traffic = new TrafficCounters();
+        traffic.Add(category, NetDirection.Recv, Above);
+        ProcessRow process = new(new ProcessIdentity("baidu", "百度网盘", null), traffic, traffic);
+        return new(T0, traffic, traffic, mode == MeterMode.Admin ? [process] : [],
+            default, default, 0, 0, InterfaceMap.Empty, mode);
+    }
+
+    [Theory]
+    [InlineData(MeterMode.Admin, "baidu")]
+    [InlineData(MeterMode.User, "*")]
+    public void OffCampusTrafficNeitherAlertsNorCountsTowardTheNextCampusStreak(MeterMode mode, string key)
+    {
+        var a = new RateAlerter(1, 3, TimeSpan.FromMinutes(5));
+        var snap = Download(mode);
+        var config = new AppConfig();
+        RateAlert? Tick(int second, bool canAlert) =>
+            a.Update(snap with { Time = T0.AddSeconds(second) }, config, canAlert);
+
+        Assert.Null(Tick(0, true));
+        Assert.Null(Tick(1, true));
+        Assert.True(a.IsAbove);
+        for (int i = 2; i < 40; i++)
+        {
+            Assert.Null(Tick(i, false));
+            Assert.False(a.IsAbove);
+        }
+        Assert.Null(Tick(40, true));
+        Assert.True(a.IsAbove);
+        Assert.Null(Tick(41, true));
+        Assert.Equal(key, Tick(42, true)?.ProcessKey);
+    }
+
+    [Fact]
+    public void NetworkChangeResetsTheHighlightButPreservesCooldownAndSnooze()
+    {
+        var a = new RateAlerter(1, 1, TimeSpan.FromMinutes(5));
+        Assert.NotNull(a.Update(T0, Above, Baidu));
+        a.SnoozedUntil = T0.AddMinutes(1);
+        a.ResetStreak();
+        Assert.False(a.IsAbove);
+        Assert.Null(a.Update(T0.AddSeconds(1), Above, Quark));
+        Assert.Null(a.Update(T0.AddMinutes(2), Above, Baidu));
+        Assert.NotNull(a.Update(T0.AddMinutes(2), Above, Quark));
+    }
+
+    [Theory]
+    [InlineData(TrafficCategory.V4Hotspot)]
+    [InlineData(TrafficCategory.V6Nat64Hotspot)]
+    public void ConfirmedSplitExcludesHotspotTrafficFromAlerts(TrafficCategory category)
+    {
+        var a = new RateAlerter(1, 1, TimeSpan.Zero);
+        Assert.Null(a.Update(Download(MeterMode.Admin, category), new AppConfig(), canAlert: true));
+        Assert.False(a.IsAbove);
+    }
+
+    [Fact]
+    public void CampusAlertNeedsAProcessWithBilledTrafficInAdminMode()
+    {
+        var a = new RateAlerter(1, 1, TimeSpan.Zero);
+        var snap = Download(MeterMode.Admin);
+        var mobile = Download(MeterMode.Admin, TrafficCategory.V4Hotspot);
+        var config = new AppConfig();
+        Assert.Null(a.Update(snap with { Processes = [] }, config, canAlert: true));
+        Assert.Null(a.Update(snap with { Processes = mobile.Processes }, config, canAlert: true));
+        Assert.True(a.IsAbove);
+        Assert.Equal("baidu", a.Update(snap, config, canAlert: true)?.ProcessKey);
+    }
 
     [Fact]
     public void AlertsAfterSustainedSeconds()

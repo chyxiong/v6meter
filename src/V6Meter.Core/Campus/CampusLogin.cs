@@ -133,7 +133,10 @@ public static partial class CampusLogin
 }
 
 /// <param name="LoggedIn">This computer is logged in on this gateway (its status page shows usage).</param>
-public sealed record GatewayState(string Gateway, bool LoggedIn);
+public sealed record GatewayState(string Gateway, bool LoggedIn)
+{
+    internal CampusStatus? Status { get; init; }
+}
 
 /// <summary>What the auto-login needs from the network; faked in tests.</summary>
 public interface ICampusNetwork
@@ -179,7 +182,9 @@ public sealed class CampusNetwork(Func<int?>? interfaceIndex = null) : ICampusNe
             {
                 byte[] page = await _quick.GetByteArrayAsync(CampusPortal.StatusUrl(g), ct).ConfigureAwait(false);
                 // Something answered at a campus address; it is only our gateway if the page is the campus portal.
-                return CampusPortal.IsCampusPortalPage(page) ? new GatewayState(g, LoggedIn: CampusPortal.Parse(page) != null) : null;
+                if (!CampusPortal.IsCampusPortalPage(page)) return null;
+                var status = CampusPortal.Parse(page);
+                return new GatewayState(g, LoggedIn: status != null) { Status = status };
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
             {
@@ -192,7 +197,8 @@ public sealed class CampusNetwork(Func<int?>? interfaceIndex = null) : ICampusNe
 
     public async Task<LoginReply> LoginAsync(string gateway, CampusAccount account, CancellationToken ct)
     {
-        var content = new ByteArrayContent(CampusLogin.BuildBody(account));
+        ct.ThrowIfCancellationRequested();
+        using var content = new ByteArrayContent(CampusLogin.BuildBody(account));
         content.Headers.ContentType = new MediaTypeHeaderValue("application/x-www-form-urlencoded");
         try
         {
@@ -200,7 +206,8 @@ public sealed class CampusNetwork(Func<int?>? interfaceIndex = null) : ICampusNe
             byte[] body = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
             var reply = CampusLogin.ParseReply(Encoding.GetEncoding(936).GetString(body));
             // The gateway opens the route a moment after answering; give it a second before the caller re-probes.
-            await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+            if (reply.Outcome is not (LoginOutcome.Blocked or LoginOutcome.WrongCredentials))
+                await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
             return reply;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)

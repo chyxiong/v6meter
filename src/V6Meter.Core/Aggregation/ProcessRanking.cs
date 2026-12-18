@@ -1,15 +1,13 @@
 using V6Meter.Core.Etw;
-using V6Meter.Core.Model;
 
 namespace V6Meter.Core.Aggregation;
 
 /// <summary>
-/// Which processes the main window lists: only those that downloaded a meaningful amount this run, and at
-/// most a fixed number of them. When there are more, the ones with the smallest total drop out.
+/// Select rows before the table applies the user's column sort.
 /// </summary>
 public static class ProcessRanking
 {
-    /// <summary>Rows below this total (v4 + v6 download this run) are not shown. Also used for the proxy hint.</summary>
+    /// <summary>Floor for the cumulative download list only.</summary>
     public const long MinTotalBytes = 10L * 1024 * 1024;
 
     public const int MaxRows = 20;
@@ -18,7 +16,15 @@ public static class ProcessRanking
     public static long TotalDown(TrafficCounters t) => t.V4(NetDirection.Recv) + t.V6(NetDirection.Recv);
 
     public static IReadOnlyList<ProcessRow> Visible(IEnumerable<ProcessRow> rows, long minBytes = MinTotalBytes, int maxRows = MaxRows) =>
-        rows.Select(p => (p, total: TotalDown(p.Total)))
+        Rank(rows, p => p.Total, minBytes, maxRows);
+
+    /// <summary>Show active downloads immediately, even in the first second of a new process.</summary>
+    public static IReadOnlyList<ProcessRow> Live(IEnumerable<ProcessRow> rows, int maxRows = MaxRows) =>
+        Rank(rows, p => p.LastSecond, 1, maxRows);
+
+    private static IReadOnlyList<ProcessRow> Rank(IEnumerable<ProcessRow> rows, Func<ProcessRow, TrafficCounters> sample,
+        long minBytes, int maxRows) =>
+        rows.Select(p => (p, total: TotalDown(sample(p))))
             .Where(x => x.total >= minBytes)
             .OrderByDescending(x => x.total)
             .ThenBy(x => x.p.Identity.Key, StringComparer.Ordinal) // stable on ties, so rows do not swap in and out

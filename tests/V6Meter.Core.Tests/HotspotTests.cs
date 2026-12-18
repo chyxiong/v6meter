@@ -19,6 +19,195 @@ public sealed class HotspotTests
     private const AddressFamily V4 = AddressFamily.InterNetwork;
     private const AddressFamily V6 = AddressFamily.InterNetworkV6;
 
+    [Fact]
+    public void SelectingAnAdapterDoesNotEnableAnIdleOrStoppingSplit()
+    {
+        var intent = new HotspotIntent();
+        var check = intent.Begin(HotspotAction.Check);
+        Assert.False(intent.Requested);
+        var apply = intent.Begin(HotspotAction.Apply);
+        Assert.True(intent.Requested);
+        intent.Complete(check, false); // cancelled check must not override an explicit apply
+        Assert.True(intent.Requested);
+        intent.Complete(apply, true);
+        check = intent.Begin(HotspotAction.Check);
+        Assert.True(intent.Requested); // target switch while manually split
+        apply = intent.Begin(HotspotAction.Apply);
+        int stop = intent.Begin(HotspotAction.Stop);
+        Assert.False(intent.Requested);
+        Assert.False(intent.IsCurrent(apply));
+        intent.Complete(check, true);
+        Assert.False(intent.Requested);
+        intent.Complete(stop, false);
+        intent.Begin(HotspotAction.Check); // rechecking a phone warning
+        Assert.False(intent.Requested);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReviewManualShouldNotSwitchToAnotherNetworkOnSameAdapter(bool addressOnly)
+    {
+        var f = new Fake();
+        f.Adapters[1] = f.Adapters[1] with { Name = "WLAN" };
+        var c = new HotspotController(f, f);
+        await c.EvaluateAsync(true, Phone);
+        f.Adapters[1] = f.Adapters[1] with
+        {
+            Gateway = addressOnly ? f.Adapters[1].Gateway : "192.168.99.1",
+            Addresses = new HashSet<IPAddress> { IPAddress.Parse("192.168.99.5") }
+        };
+        await c.EvaluateAsync(HotspotAction.Check.ShouldApply(false, c.Active != null), Phone,
+             allowMissingTarget: true, automatic: false);
+        Assert.Null(c.Active);
+        Assert.Null(f.Load());
+        Assert.Empty(f.Routes);
+        Assert.Equal(new Metric(25, true), f.V4Metric);
+        // The same connection change is allowed when the user opts into automatic switching.
+        await c.EvaluateAsync(true, Phone, allowMissingTarget: true, automatic: true);
+        Assert.Equal(f.Adapters[1], c.Active!.Target);
+    }
+
+    [Theory]
+    [InlineData(",\"Applied\":9000")]
+    [InlineData(",\"Automatic\":true")]
+    [InlineData("\"Value\":25,")]
+    public async Task ReviewMissingAppliedDoesNotLoseUndoRecord(string missing)
+    {
+        var f = new Fake();
+        var c = new HotspotController(f, f);
+        await c.EvaluateAsync(true, Phone);
+        Assert.Contains(missing, f.Json);
+        f.Json = f.Json!.Replace(missing, "");
+        var snapshot = (f.Json, f.Writes);
+        var restarted = new HotspotController(f, f);
+        Assert.Throws<InvalidDataException>(() => restarted.Restore());
+        Assert.Equal(snapshot, (f.Json, f.Writes));
+    }
+
+    [Fact]
+    public async Task ReviewWakePhoneReturnsOnlyAfterTransientAbsence()
+    {
+        var f = new Fake();
+        long now = 0;
+        var c = new HotspotController(f, f, () => now);
+        await c.EvaluateAsync(true, Phone, automatic: true);
+        var recovery = new HotspotRecovery();
+        recovery.Begin(0);
+        var phone = f.Adapters[1];
+        f.Adapters.Clear();
+        now = 2500;
+        await c.EvaluateAsync(true, Phone, allowMissingTarget: true, automatic: true);
+        Assert.Null(c.CheckAfterStop(Phone));
+        Assert.Equal(RecoveryDecision.Retry, recovery.Check(2500, c.Active != null));
+        f.Adapters.Add(phone);
+        f.ResolveRoute = _ => 11;
+        foreach (var ms in new[] { 5000, 7500, 10000 })
+        {
+            now = ms;
+            var ex = await Assert.ThrowsAsync<HotspotNetworkNotReadyException>(() =>
+                c.EvaluateAsync(true, Phone, allowMissingTarget: true, automatic: true));
+            var risk = c.CheckAfterStop(Phone);
+            if (recovery.Check(ms, c.Active != null, ex) == RecoveryDecision.Retry) continue;
+            Assert.NotNull(HotspotWarning.Check(f, Phone));
+            Assert.NotNull(risk);
+        }
+    }
+
+    [Fact]
+    public async Task TransientNoRouteRetainsOriginalTargetForOneGracePeriodOnly()
+    {
+        long now = 0;
+        var f = new Fake();
+        var c = new HotspotController(f, f, () => now);
+        await c.EvaluateAsync(true, Phone);
+        f.Adapters.RemoveAt(0);
+        f.ResolveRoute = _ => throw new System.ComponentModel.Win32Exception(1168);
+        await Assert.ThrowsAsync<HotspotNetworkNotReadyException>(() =>
+            c.EvaluateAsync(true, Phone, allowMissingTarget: true, automatic: true));
+        Assert.Null(c.CheckAfterStop(Other));
+        now = 9000;
+        f.ResolveRoute = _ => 11;
+        Assert.Contains("USB Ethernet", c.CheckAfterStop(Other)!.Message);
+        now = 11_000;
+        f.ResolveRoute = _ => 7;
+        Assert.Null(c.CheckAfterStop(Other));
+        f.ResolveRoute = _ => 11;
+        Assert.Null(c.CheckAfterStop(Phone));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReviewTargetStartsReturningCampusPortalWhileUnchanged(bool automatic)
+    {
+        var f = new Fake();
+        var c = new HotspotController(f, f);
+        HotspotLink? accounting = null;
+        c.AccountingChanged += (l, _) => accounting = l;
+        await c.EvaluateAsync(true, Phone, automatic: true);
+        Assert.NotNull(accounting);
+        f.TargetIsCampus = true;
+        Assert.True(await f.IsCampusAsync(f.Adapters[1], default));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            c.EvaluateAsync(true, Phone, allowMissingTarget: automatic, automatic: automatic));
+        Assert.Contains("所选热点网卡", error.Message);
+        Assert.Null(accounting);
+        Assert.Null(c.Active);
+        Assert.Null(f.Json);
+        Assert.Null(c.CheckAfterStop(Phone));
+    }
+
+    [Fact]
+    public async Task RotatingTemporaryIpv6AddressesUpdatesAccountingWithoutRestartingSplit()
+    {
+        var f = new Fake();
+        var c = new HotspotController(f, f);
+        int transitions = 0;
+        c.Changed += _ => transitions++;
+        HotspotLink? accounting = null;
+        c.AccountingChanged += (l, _) => accounting = l;
+        await c.EvaluateAsync(true, Phone);
+        var before = (f.Json, f.Writes);
+        var ip = IPAddress.Parse("2001:db8::123");
+        f.Adapters[1] = f.Adapters[1] with { Addresses = new HashSet<IPAddress> { ip } };
+        await c.EvaluateAsync(true, Phone, allowMissingTarget: true);
+        Assert.Equal(1, transitions);
+        Assert.Contains(ip, accounting!.Addresses);
+        Assert.Contains(ip, c.Active!.Target.Addresses);
+        Assert.Equal(before, (f.Json, f.Writes));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task ReviewTargetChangesDuringApply(int index)
+    {
+        var f = new Fake();
+        var c = new HotspotController(f, f);
+        f.BeforeAdd = _ => f.Adapters[index] = f.Adapters[index] with { Gateway = "192.168.99.1" };
+        await Assert.ThrowsAsync<HotspotNetworkNotReadyException>(() => c.EvaluateAsync(true, Phone));
+        Assert.Null(c.Active);
+        Assert.Null(f.Load());
+        Assert.Empty(f.Routes);
+        Assert.Equal(new Metric(25, true), f.V4Metric);
+        Assert.Equal(new Metric(53, false), f.V6Metric);
+    }
+
+    [Fact]
+    public async Task SameIpv4OnBothLinksRejectsSplitBeforeWriting()
+    {
+        var f = new Fake();
+        var c = new HotspotController(f, f);
+        var ip = IPAddress.Parse("10.0.0.2");
+        f.Adapters[0] = f.Adapters[0] with { Addresses = new HashSet<IPAddress> { ip } };
+        f.Adapters[1] = f.Adapters[1] with { Addresses = new HashSet<IPAddress> { ip } };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => c.EvaluateAsync(true, Phone));
+        Assert.Contains("相同的 IPv4", error.Message);
+        Assert.Equal(0, f.Writes);
+        Assert.Null(f.Load());
+    }
+
     private sealed class Fake : IHotspotNetwork, IHotspotStore
     {
         public bool TargetIsCampus;

@@ -7,8 +7,7 @@ public static class IfCounters
 {
     public static bool TryRead(int interfaceIndex, out ulong inOctets, out ulong outOctets)
     {
-        var row = new MibIfRow2 { InterfaceIndex = (uint)interfaceIndex };
-        if (interfaceIndex >= 0 && GetIfEntry2(ref row) == 0)
+        if (TryRead(interfaceIndex, out var row))
         {
             inOctets = row.InOctets;
             outOctets = row.OutOctets;
@@ -16,6 +15,12 @@ public static class IfCounters
         }
         inOctets = outOctets = 0;
         return false;
+    }
+
+    internal static bool TryRead(int interfaceIndex, out MibIfRow2 row)
+    {
+        row = new MibIfRow2 { InterfaceIndex = (uint)interfaceIndex };
+        return interfaceIndex > 0 && GetIfEntry2(ref row) == 0;
     }
 
     [DllImport("iphlpapi.dll")]

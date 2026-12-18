@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.NetworkInformation;
 using V6Meter.Core.Aggregation;
 using V6Meter.Core.Classification;
@@ -16,6 +17,7 @@ namespace V6Meter.Core;
 public sealed class UserModeEngine : IMeterEngine
 {
     private readonly FamilySplitEstimator _estimator = new();
+    private readonly AdapterSampler _adapters = new();
     private readonly Reconciler _nicDeltas = new(); // used only for its per-NIC delta / reset handling
     private readonly TrafficCounters _total = new();
     private readonly CancellationTokenSource _cts = new();
@@ -37,9 +39,15 @@ public sealed class UserModeEngine : IMeterEngine
 
     public void UpdateOptions(ClassifierOptions options) { } // nothing is classified in user mode
 
-    public void NotifyResumed() => _addressesChanged = true;
+    public void NotifyResumed() => InvalidateInterfaces();
 
-    private void OnAddressChanged(object? sender, EventArgs e) => _addressesChanged = true;
+    private void OnAddressChanged(object? sender, EventArgs e) => InvalidateInterfaces();
+
+    private void InvalidateInterfaces()
+    {
+        _adapters.Invalidate();
+        _addressesChanged = true;
+    }
 
     private DateTime _lastRebuild;
 
@@ -51,10 +59,11 @@ public sealed class UserModeEngine : IMeterEngine
 
     private async Task RunAsync(CancellationToken ct)
     {
+        long start = Stopwatch.GetTimestamp();
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
         {
-            try { TickOnce(); }
+            try { TickOnce(start); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 System.Diagnostics.Trace.TraceError($"v6meter user-mode tick failed: {ex}");
@@ -62,7 +71,7 @@ public sealed class UserModeEngine : IMeterEngine
         }
     }
 
-    private void TickOnce()
+    private void TickOnce(long start)
     {
         // A degraded map (adapter query failed, kinds guessed) is retried every few seconds.
         if (_addressesChanged || (_map.Degraded && DateTime.UtcNow - _lastRebuild > TimeSpan.FromSeconds(5)))
@@ -71,10 +80,7 @@ public sealed class UserModeEngine : IMeterEngine
             RebuildMap();
         }
 
-        var nics = new Dictionary<int, NicCounters>();
-        foreach (var iface in _map.AddressedPhysical)
-            if (IfCounters.TryRead(iface.Index, out var i, out var o))
-                nics[iface.Index] = new NicCounters(i, o);
+        var rates = _adapters.Capture(_map, out var nics);
         var nic = _nicDeltas.Update(nics, new Dictionary<int, InterfaceBytes>());
 
         var second = new TrafficCounters();
@@ -88,8 +94,12 @@ public sealed class UserModeEngine : IMeterEngine
         }
         _total.Add(second);
 
+        // Anchor the second to the timer's own start so small scheduling jitter
+        // around a wall-clock boundary does not create a gap.
+        long sample = (long)Math.Round(Stopwatch.GetElapsedTime(start).TotalSeconds);
         Tick?.Invoke(new MeterSnapshot(
-            DateTime.Now, second, _total.Clone(), [], default, default, 0, 0, _map, MeterMode.User));
+            DateTime.Now, second, _total.Clone(), [], default, default, 0, 0, _map, MeterMode.User)
+            { SampleSecond = sample, Adapters = rates });
     }
 
     public void Dispose()

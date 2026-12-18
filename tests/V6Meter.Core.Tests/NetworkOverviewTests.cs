@@ -1,7 +1,10 @@
 using System.ComponentModel;
 using System.Net;
+using V6Meter.App.Ui;
 using V6Meter.Core.Aggregation;
+using V6Meter.Core.Alerts;
 using V6Meter.Core.Campus;
+using V6Meter.Core.Config;
 using V6Meter.Core.Etw;
 using V6Meter.Core.Hotspot;
 using V6Meter.Core.Interfaces;
@@ -14,6 +17,89 @@ public sealed class NetworkOverviewTests
     private static readonly Split Split = new(
         new("campus", 7, "WLAN", "", true, new HashSet<IPAddress>()),
         new("phone", 9, "USB", "", true, new HashSet<IPAddress>()));
+
+    [Fact]
+    public void CampusLossRetriesAreBoundedAndRearmAfterRecovery()
+    {
+        var s = new CampusRefreshSchedule();
+        Assert.Equal(TimeSpan.FromHours(1), s.AfterQuery(true, true));
+        Assert.Equal(TimeSpan.FromSeconds(30), s.AfterQuery(false, false));
+        Assert.Equal(TimeSpan.FromMinutes(2), s.AfterQuery(false, false));
+        Assert.Equal(TimeSpan.FromHours(1), s.AfterQuery(false, false));
+        Assert.Equal(TimeSpan.FromHours(1), s.AfterQuery(false, false));
+        Assert.Equal(TimeSpan.FromHours(1), s.AfterQuery(true, false)); // recognized login page
+        Assert.Equal(TimeSpan.FromSeconds(30), s.AfterQuery(false, false));
+        s.NetworkChanged();
+        Assert.Equal(TimeSpan.FromSeconds(30), s.AfterQuery(false, false));
+        Assert.Equal(TimeSpan.FromHours(1), s.AfterQuery(true, true));
+        Assert.Equal(TimeSpan.FromSeconds(30), s.AfterQuery(false, false));
+    }
+
+    [Fact]
+    public void HistoryShowsOnlyTheLatestMinuteAndLeavesGapsForMissingSamples()
+    {
+        var history = new RateHistory();
+        history.Push(100, 99, 1);
+        history.Push(102, 21, 4);
+        history.Push(102, 22, 5);
+        Assert.Equal(99, history[57]);
+        Assert.Equal(0, history[58]);
+        Assert.Equal(22, history.Down);
+        Assert.Equal(5, history.Up);
+        for (int i = 103; i < 160; ++i) history.Push(i, 0, 0);
+        Assert.Equal(99, history.Peak);
+        history.Push(160, 0, 0);
+        Assert.Equal(22, history.Peak);
+        history.Push(760, 0, 0);
+        Assert.Equal(0, history.Peak);
+        Assert.True(history.Changed);
+        history.Push(761, 0, 0);
+        Assert.False(history.Changed);
+    }
+
+    [Theory]
+    [InlineData(MeterMode.Admin)]
+    [InlineData(MeterMode.User)]
+    public void CampusDetectionAndConfirmedRoutesGateTheEntireAlertStreak(MeterMode mode)
+    {
+        var campus = new InterfaceInfo(7, "WLAN", "", InterfaceKind.Physical) { IsUplink = true };
+        var usb = campus with { Index = 9, Name = "USB" };
+        var one = new InterfaceMap([(campus, [IPAddress.Parse("10.0.0.2")])]);
+        var two = new InterfaceMap([(campus, [IPAddress.Parse("10.0.0.2")]), (usb, [IPAddress.Parse("10.1.0.3")])]);
+        var single = PublicRoutes.Read(_ => 7);
+        var mixed = PublicRoutes.Read(ip => ip.Contains(':') ? 7 : 9);
+        var traffic = new TrafficCounters();
+        traffic.Add(TrafficCategory.V4Billed, NetDirection.Recv, 12L << 20);
+        var cfg = new AppConfig();
+        var a = new RateAlerter(5, 3, TimeSpan.Zero);
+        long second = 0;
+        void Check(InterfaceMap map, PublicRoutes? routes, CampusState state, bool eligible, bool notify = false,
+            Split? split = null, bool recovery = false)
+        {
+            var network = NetworkView.Create(map, routes, state, split, recovery, traffic);
+            var snap = new MeterSnapshot(DateTime.Today, traffic, traffic,
+                mode == MeterMode.User ? [] : [new(new("app", "app", null), traffic, traffic)],
+                default, default, 0, 0, map, mode) { SampleSecond = ++second };
+            Assert.Equal(notify, a.Update(snap, cfg, network.CanAlert) != null);
+            Assert.Equal(eligible, a.IsAbove);
+        }
+
+        Check(one, single, CampusState.Detected, true);
+        Check(one, single, CampusState.Detected, true);
+        Check(one, single, CampusState.Undetected, false);
+        Check(one, null, CampusState.Detected, false);
+        Check(one, PublicRoutes.Read(_ => 0), CampusState.Detected, false);
+        Check(two, single, CampusState.Detected, false);
+        Check(two, mixed, CampusState.Detected, false);
+        Check(two, mixed, CampusState.Checking, false, split: Split);
+        Check(two, mixed, CampusState.Undetected, false, split: Split);
+        Check(two, mixed, CampusState.Detected, false, split: Split, recovery: true);
+        Check(two, single, CampusState.Detected, false, split: Split);
+        Check(one, single, CampusState.Detected, true);
+        Check(one, single, CampusState.Detected, true);
+        Check(one, single, CampusState.Detected, true, notify: true);
+        Check(two, mixed, CampusState.Detected, true, notify: true, split: Split);
+    }
 
     [Fact]
     public void DistinguishesCampusLoginUsageAndUnrelatedPrivateHost()
