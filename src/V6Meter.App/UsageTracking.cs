@@ -109,8 +109,11 @@ internal sealed partial class TrayApp
     // Never bury a pending stop, restore error or post-stop warning in a submenu.
     private void AddCampusMenu(ContextMenuStrip menu)
     {
-        var group = new ToolStripMenuItem("校园网");
-        var detect = new ToolStripMenuItem("检测校园网", null, async (_, _) => await QueryCampusAsync());
+        var group = Submenu("校园网", "检测校园网，管理超速提醒、自动登录和热点分流。\n识别到校园网后，常用选项会移到上一级菜单。");
+        var detect = new ToolStripMenuItem("检测校园网", null, async (_, _) => await QueryCampusAsync())
+        {
+            ToolTipText = "重新检查能否访问学校认证页。\n已登录时可查询本月用量、使用时长和账户余额。"
+        };
         var controls = new[] { BuildAlertMenu(menu), BuildAutoLoginMenu(menu), BuildHotspotSplitMenu(menu) };
         menu.Items.Add(group);
         group.DropDownItems.Add(detect);

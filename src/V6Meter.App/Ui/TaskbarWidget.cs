@@ -245,8 +245,14 @@ internal sealed class TaskbarWidget : Form
         base.OnMouseUp(e);
         if (e.Button == MouseButtons.Left)
             LeftClicked?.Invoke(this, EventArgs.Empty);
-        else if (e.Button == MouseButtons.Right)
-            RightClickMenu?.Show(Cursor.Position);
+        else if (e.Button == MouseButtons.Right && RightClickMenu is { } menu)
+        {
+            menu.Show(Cursor.Position);
+            // WS_EX_NOACTIVATE leaves the previous app in the foreground. Activate only
+            // the popup so clicking back into that app dismisses it and Esc returns focus.
+            if (menu.Visible)
+                SetForegroundWindow(menu.Handle);
+        }
     }
 
     private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
@@ -316,6 +322,7 @@ internal sealed class TaskbarWidget : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string? name);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr h);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr h, out RECT r);

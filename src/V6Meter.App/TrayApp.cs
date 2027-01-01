@@ -189,43 +189,68 @@ internal sealed partial class TrayApp : ApplicationContext
             ShowMainWindow();
     }
 
+    private static ToolStripMenuItem Submenu(string text, string help)
+    {
+        var item = new ToolStripMenuItem(text) { ToolTipText = help };
+        // Each nested menu has its own tooltip setting, including when it changes parent.
+        item.DropDown.ShowItemToolTips = true;
+        return item;
+    }
+
     private ContextMenuStrip BuildMenu()
     {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("打开主窗口", null, (s, e) => ShowMainWindow());
-        var widgetItem = new ToolStripMenuItem("在任务栏显示速率") { Checked = AppSettings.ShowTaskbarWidget, CheckOnClick = true };
+        var menu = new ContextMenuStrip { ShowItemToolTips = true };
+        menu.Items.Add("打开主窗口", null, (s, e) => ShowMainWindow()).ToolTipText =
+            "查看实时网速、今日流量和 IPv4 / IPv6 出口。\n关闭主窗口后，v6meter 仍在托盘运行。";
+        var widgetItem = new ToolStripMenuItem("在任务栏显示速率")
+        {
+            Checked = AppSettings.ShowTaskbarWidget, CheckOnClick = true,
+            ToolTipText = "在底部任务栏显示实时网速，可在“设置”中切换样式。\n取消勾选只隐藏数字，流量统计仍会继续。"
+        };
         widgetItem.CheckedChanged += (s, e) => SetWidgetEnabled(widgetItem.Checked);
         menu.Items.Add(widgetItem);
         _autostartItem.Click += async (s, e) => await SetAutostartAsync(!_autostartItem.Checked);
+        _autostartItem.ToolTipText = "勾选后，当前用户登录 Windows 约 10 秒后自动启动。\n更改此选项时，系统可能要求管理员确认。";
         menu.Items.Add(_autostartItem);
         menu.Opening += (s, e) => RefreshAutostart();
         AddCampusMenu(menu);
-        menu.Items.Add("设置…", null, (s, e) => ShowSettings());
-        menu.Items.Add("编辑配置文件（高级）", null, (s, e) => OpenConfig());
+        menu.Items.Add("设置…", null, (s, e) => ShowSettings()).ToolTipText =
+            "调整任务栏样式、全屏静默、热点预算和校园网提醒。\n切换便携模式后，需重启 v6meter 才会生效。";
+        menu.Items.Add("编辑配置文件（高级）", null, (s, e) => OpenConfig()).ToolTipText =
+            "用记事本打开程序目录下的 config.json，可修改网段等高级设置。\n保存后会自动读取，格式有误时继续使用上次有效配置。";
         if (Mode == MeterMode.User)
-            menu.Items.Add("以管理员身份运行（显示进程、支持热点分流）", null, (s, e) => RestartElevated());
+            menu.Items.Add("以管理员身份运行（显示进程、支持热点分流）", null, (s, e) => RestartElevated()).ToolTipText =
+                "确认授权后重启 v6meter，尝试启用进程统计和热点分流功能。\n今日流量保留，本次统计重新开始。";
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出", null, (s, e) => Exit());
+        menu.Items.Add("退出", null, (s, e) => Exit()).ToolTipText =
+            "保存今日流量，停止监控和自动登录，退出托盘程序。\n如已分流，会尝试还原网络设置，但不会断开手机热点。";
         return menu;
     }
 
     /// <summary>"超速提醒" submenu: pause for an hour / for today, or resume. Its labels refresh on open.</summary>
     private ToolStripMenuItem BuildAlertMenu(ContextMenuStrip owner)
     {
-        var root = new ToolStripMenuItem("超速提醒");
+        var root = Submenu("超速提醒", "暂停或恢复校园网下载超速通知。\n暂停期间仍会统计流量并显示超速高亮。");
         var status = new ToolStripMenuItem { Enabled = false };
         var resume = new ToolStripMenuItem("恢复提醒", null, (s, e) => SnoozeAlerts(default));
         root.DropDownItems.Add(status);
         root.DropDownItems.Add(new ToolStripSeparator());
-        root.DropDownItems.Add("1 小时内不再提醒", null, (s, e) => SnoozeAlerts(RateAlerter.OneHourFrom(DateTime.Now)));
-        root.DropDownItems.Add("今天不再提醒", null, (s, e) => SnoozeAlerts(RateAlerter.EndOfDay(DateTime.Now)));
+        root.DropDownItems.Add("1 小时内不再提醒", null, (s, e) => SnoozeAlerts(RateAlerter.OneHourFrom(DateTime.Now))).ToolTipText =
+            "从现在起暂停超速通知 1 小时。\n流量统计、超速高亮和热点预算提醒不受影响。";
+        root.DropDownItems.Add("今天不再提醒", null, (s, e) => SnoozeAlerts(RateAlerter.EndOfDay(DateTime.Now))).ToolTipText =
+            "暂停超速通知，明天零点自动恢复。\n即使重启 v6meter，暂停也会保持到零点。";
         root.DropDownItems.Add(resume);
         owner.Opening += (s, e) =>
         {
             bool snoozed = _rateAlerter.IsSnoozed(DateTime.Now);
             root.Text = snoozed ? "超速提醒（已暂停）" : "超速提醒";
             status.Text = snoozed ? $"已暂停，{SnoozeEndText(_rateAlerter.SnoozedUntil)}恢复" : "仅在校园网下提醒";
+            string rate = Mode == MeterMode.User ? "校园网 IPv4 估算下载速率" : "校园网计费下载速率";
+            status.ToolTipText = _rateAlerter.ThresholdMiBPerSec > 0
+                ? $"{rate}连续 {_rateAlerter.SustainSeconds} 秒超过 {_rateAlerter.ThresholdMiBPerSec} MB/s 时提醒。\n可在“设置”中调整阈值和持续时间。"
+                : "当前下载速率阈值为 0，超速提醒已关闭。\n在“设置”中输入大于 0 的阈值即可启用。";
             resume.Enabled = snoozed;
+            resume.ToolTipText = snoozed ? "立即取消暂停，继续按“设置”中的阈值提醒。" : "当前没有暂停中的超速提醒。";
         };
         return root;
     }
@@ -555,7 +580,7 @@ internal sealed partial class TrayApp : ApplicationContext
     /// <summary>"自动登录校园网" submenu: status, on/off, account. Labels refresh when the menu opens.</summary>
     private ToolStripMenuItem BuildAutoLoginMenu(ContextMenuStrip owner)
     {
-        var root = new ToolStripMenuItem("自动登录校园网");
+        var root = Submenu("自动登录校园网", "查看登录状态，管理校园网账号和掉线后的自动重连。");
         var status = new ToolStripMenuItem { Enabled = false };
         var toggle = new ToolStripMenuItem("开启自动登录");
         toggle.Click += (s, e) => SetAutoLogin(!AppSettings.CampusAutoLogin);
@@ -563,18 +588,31 @@ internal sealed partial class TrayApp : ApplicationContext
         root.DropDownItems.Add(status);
         root.DropDownItems.Add(new ToolStripSeparator());
         root.DropDownItems.Add(toggle);
-        root.DropDownItems.Add("设置账号密码…", null, (s, e) => EditCampusAccount());
+        root.DropDownItems.Add("设置账号密码…", null, (s, e) => EditCampusAccount()).ToolTipText =
+            "填写或更新校园网账号，并选择是否自动登录。\n账号密码保存在当前用户的 Windows 凭据管理器中。";
         root.DropDownItems.Add(forget);
         owner.Opening += (s, e) =>
         {
             bool on = AppSettings.CampusAutoLogin && _autoLogin.Account != null;
             toggle.Checked = on;
+            toggle.ToolTipText = on
+                ? "取消勾选后停止自动登录，保留已保存的账号密码。\n不会断开当前校园网连接。"
+                : "启动、切换网络或唤醒后检查校园网，掉线时尝试登录。\n首次开启需要填写校园网账号密码。";
             status.Text = on ? AutoLoginStatusText() : "未开启";
+            status.ToolTipText = !on ? "自动登录已关闭，仍可在主窗口手动登录。"
+                : _autoLogin.State == AutoLoginState.WrongCredentials
+                    ? "账号或密码有误，已停止重试。请在下方更新账号密码。"
+                    : "这里显示最近一次校园网检查结果。\n在线期间每 5 分钟复查一次。";
             root.Text = on && _autoLogin.State == AutoLoginState.WrongCredentials
                 ? "自动登录校园网（已停止）" : "自动登录校园网";
         };
         root.DropDownOpening += (_, _) =>
+        {
             forget.Enabled = _autoLogin.Account != null || CampusCredentials.Load() != null;
+            forget.ToolTipText = forget.Enabled
+                ? "确认后删除本机保存的校园网账号密码，并关闭自动登录。\n不会注销学校账户或断开当前连接。"
+                : "当前 Windows 用户没有保存校园网账号密码。";
+        };
         return root;
     }
 

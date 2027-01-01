@@ -150,11 +150,17 @@ internal sealed partial class TrayApp
 
     private ToolStripMenuItem BuildHotspotSplitMenu(ContextMenuStrip owner)
     {
-        var root = new ToolStripMenuItem("热点分流");
+        const string needAdmin = "需要管理员完整模式。请从右键菜单选择“以管理员身份运行”。";
+        var root = Submenu("热点分流", "让公网 IPv4 走手机热点，IPv6 走校园网。\n分流会调整系统路由，其他应用也可能消耗手机流量。");
         var status = new ToolStripMenuItem { Enabled = false };
-        var targets = new ToolStripMenuItem("目标网卡（手机热点）");
+        var targets = Submenu("目标网卡（手机热点）", CanSplit
+            ? "选择连接手机热点或 USB 共享的网卡。\n请先确认网卡名称，避免误选校园网。" : needAdmin);
         var toggle = new ToolStripMenuItem("自动分流（按网卡识别，不区分 Wi-Fi 名称）");
-        var apply = new ToolStripMenuItem("立即应用");
+        var apply = new ToolStripMenuItem("立即应用")
+        {
+            ToolTipText = CanSplit
+                ? "按当前选择的网卡尝试分流，不改变自动分流开关。\n请先连接校园网和手机热点，再选择目标网卡。" : needAdmin
+        };
         var stop = new ToolStripMenuItem("停止并还原（关闭自动分流）");
         root.DropDownItems.AddRange(new ToolStripItem[] { status, new ToolStripSeparator(), targets, toggle, apply, stop });
         owner.Opening += (_, _) =>
@@ -171,16 +177,27 @@ internal sealed partial class TrayApp
                 : active != null ? $"IPv4 → {active.Target.Name}，IPv6 → {active.Campus.Name}"
                 : _hotspotWarning?.Title ?? _hotspotError ?? (!CanSplit ? "需要管理员完整模式"
                     : AppSettings.HotspotSplitEnabled ? "等待连接" : "未开启");
-            status.ToolTipText = _hotspotWarning?.Message ?? "";
+            status.ToolTipText = _hotspotWarning?.Message ?? _hotspotError
+                ?? (!CanSplit ? needAdmin
+                    : unconfirmed ? "请在主窗口核对 IPv4 和 IPv6 的实际出口，确认后再下载。"
+                    : active != null ? "这里显示分流指定的网卡，已建立的连接可能仍走原出口。"
+                    : "这里显示当前分流状态。可在主窗口分别查看 IPv4 和 IPv6 出口。");
             toggle.Checked = AppSettings.HotspotSplitEnabled;
             targets.Enabled = apply.Enabled = toggle.Enabled = CanSplit;
             stop.Enabled = IsElevated && _renderPath == null;
+            toggle.ToolTipText = !CanSplit ? needAdmin : toggle.Checked
+                ? "取消勾选会停止分流，并尝试还原网络设置。\n如需停止使用手机流量，请断开热点。"
+                : "连接所选网卡和校园网后自动尝试分流。\n同一无线网卡连接其他 Wi-Fi 时也可能触发。";
+            stop.ToolTipText = !stop.Enabled ? needAdmin
+                : "关闭自动分流，并尝试还原本工具改动的网络设置。\nWindows 仍可能使用手机流量，必要时请断开热点。";
         };
         root.DropDownOpening += async (_, _) =>
         {
             if (!CanSplit || _exiting) return;
             targets.DropDownItems.Clear();
-            targets.DropDownItems.Add("正在读取网卡…").Enabled = false;
+            var loading = targets.DropDownItems.Add("正在读取网卡…");
+            loading.Enabled = false;
+            loading.ToolTipText = "正在查找已联网的网卡，请稍候。";
             try
             {
                 var links = await Task.Run(_hotspotNetwork.Links);
@@ -189,7 +206,11 @@ internal sealed partial class TrayApp
                 foreach (var link in links.Where(l => l.Id != _hotspot.Active?.Campus.Id))
                 {
                     var item = new ToolStripMenuItem($"[{link.Index}] {link.Name}") {
-                        Checked = link.Id.Equals(AppSettings.HotspotAdapterId, StringComparison.OrdinalIgnoreCase)
+                        Checked = link.Id.Equals(AppSettings.HotspotAdapterId, StringComparison.OrdinalIgnoreCase),
+                        ToolTipText = $"将“{link.Name}”设为手机热点网卡。\n" +
+                            (AppSettings.HotspotSplitEnabled || _hotspotIntent.Requested
+                                ? "选择后会立即尝试通过这张网卡分流。"
+                                : "选择后仅保存网卡。点击“立即应用”或开启自动分流即可使用。")
                     };
                     item.Click += async (_, _) =>
                     {
@@ -199,14 +220,21 @@ internal sealed partial class TrayApp
                     };
                     targets.DropDownItems.Add(item);
                 }
-                if (targets.DropDownItems.Count == 0) targets.DropDownItems.Add("未找到联网网卡").Enabled = false;
+                if (targets.DropDownItems.Count == 0)
+                {
+                    var empty = targets.DropDownItems.Add("未找到联网网卡");
+                    empty.Enabled = false;
+                    empty.ToolTipText = "请连接手机热点或 USB 共享，再重新展开“热点分流”。";
+                }
             }
             catch (Exception ex)
             {
                 if (!_exiting && !root.IsDisposed)
                 {
                     targets.DropDownItems.Clear();
-                    targets.DropDownItems.Add(ex.Message).Enabled = false;
+                    var error = targets.DropDownItems.Add(ex.Message);
+                    error.Enabled = false;
+                    error.ToolTipText = "读取网卡失败，请检查网络连接后重新展开“热点分流”。";
                 }
             }
         };
